@@ -1,0 +1,129 @@
+/*
+  bench.bx: the package's speed, on the texts bench/make_input.py writes.
+  bench/go and bench/rust do the same work. Prints "name nanoseconds answer"
+  for each line of the README's table; bench/run.sh runs the three in turns.
+
+    cd bench && binx run bench.bx
+*/
+
+import fs
+import search
+import time
+
+// The best of a few turns: for at least 300 ms, and three times. Each turn
+// is long enough for a clock of milliseconds.
+fn measure(name: String, f: fn() -> Int) {
+  // How many calls take 30 ms?
+  var calls = 1
+  while true {
+    let t = time.now_ms()
+    for i in 0..calls {
+      let _ = f()
+    }
+    if time.now_ms() - t >= 30 {
+      break
+    }
+    calls = calls * 2
+  }
+
+  var best = 9_000_000_000_000_000
+  var answer = 0
+  let started = time.now_ms()
+  var turns = 0
+  while turns < 3 or time.now_ms() - started < 300 {
+    let t = time.now_ms()
+    for i in 0..calls {
+      answer = f()
+    }
+    let took = (time.now_ms() - t) * 1_000_000 / calls
+    best = took < best ? took : best
+    turns += 1
+  }
+  print("{name} {best} {answer}")
+}
+
+fn lines(name: String) -> List[String]! {
+  fs.lines("data/{name}")
+}
+
+fn main() -> ! {
+  let text = fs.read("data/text.txt")
+  let hostile = fs.read("data/hostile.txt")
+  let comments = lines("comments.txt")
+  let few = lines("few.txt")
+  let hundred = lines("hundred.txt")
+  let many = lines("words.txt")
+
+  let absent = search.finder("Chicoutimi")
+  measure("absent", fn() => absent.find(text) ?? 0)
+  measure("absent-builtin", fn() => text.find("Chicoutimi") ?? 0)
+  let common = search.finder("entrepreneur")
+  measure("common", fn() => common.find(text) ?? 0)
+  measure("common-builtin", fn() => text.find("entrepreneur") ?? 0)
+  let rare = search.finder("Trois-Rivières")
+  measure("rare", fn() => rare.count(text))
+  let often = search.finder("entrepôt")
+  measure("often", fn() => often.count(text))
+  let byte = search.finder("\n")
+  measure("byte", fn() => byte.count(text))
+  let three = search.chars("<>&")
+  measure("three", fn() => three.find(text) ?? 0)
+  measure("last", fn() => absent.find_last(text) ?? 0)
+  let needle = "{"a".repeat(500)}b"
+  let almost = search.finder(needle)
+  measure("hostile", fn() => almost.find(hostile) ?? 0)
+  measure("hostile-builtin", fn() => hostile.find(needle) ?? 0)
+
+  let fold = search.words_with(["Trois-Rivières"], search.Options(ignore_case: true))
+  measure("fold", fn() => fold.count(text))
+  let fold_one = search.finder_with("Trois-Rivières", search.Options(ignore_case: true))
+  measure("fold-finder", fn() => fold_one.count(text))
+  let w5 = search.words(few)
+  measure("few", fn() => w5.count(text))
+  let w100 = search.words(hundred)
+  measure("hundred", fn() => w100.count(text))
+  let w5000 = search.words(many)
+  measure("many", fn() => w5000.count(text))
+  measure("many-found", fn() => w5000.find_all(text).len())
+  let small = search.words_with(many, search.Options(table_memory: 1_000_000))
+  measure("many-small-table", fn() => small.count(text))
+  var with: List[String] = []
+  for w in many {
+    with.push(w.upper())
+  }
+  measure("replace", fn() => (w5000.replace_each(text, with) ?? "").len())
+  measure("replace-one", fn() => often.replace(text, "dépôt").len())
+  measure("replace-one-builtin", fn() => text.replace("entrepôt", "dépôt").len())
+  measure("which", fn() => w5000.indexes_in(text).len())
+  measure("build", fn() => search.must(many).len())
+  let filter = search.words_with(hundred, search.Options(ignore_case: true))
+  measure("comments", fn() -> Int {
+    var n = 0
+    for c in comments {
+      n += filter.contains(c) ? 1 : 0
+    }
+    n
+  })
+  measure("one-line", fn() -> Int {
+    var n = 0
+    for c in comments {
+      n += search.contains_any(c, ["casino", "loterie", "crypto"]) ? 1 : 0
+    }
+    n
+  })
+  measure("short", fn() -> Int {
+    var n = 0
+    for c in comments {
+      n += common.contains(c) ? 1 : 0
+    }
+    n
+  })
+  measure("short-builtin", fn() -> Int {
+    var n = 0
+    for c in comments {
+      n += c.contains("entrepreneur") ? 1 : 0
+    }
+    n
+  })
+  print("memory {w5000.memory()} {small.memory()}")
+}
