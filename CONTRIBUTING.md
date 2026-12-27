@@ -1,0 +1,19 @@
+# Contributing to search
+
+Thanks for helping! search finds text in text: one word, some characters, or thousands of words in one pass, in memory or in a stream.
+
+## Reporting a problem or an idea
+
+Questions and open-ended ideas go to the [discussions board](https://github.com/orgs/binx-lang/discussions), shared by every BinX repository. For a bug or a concrete change, use the issue forms: they ask for what's needed to act on it (the words, the text, the options, `binx --version`, your system). Search the issues first; it may already be there. A security problem (a text or a list of words that takes more than linear time, or memory past `max_memory`) goes to GitHub's private [Report a vulnerability](https://github.com/binx-packages/search/security/advisories/new) form, never a public issue.
+
+## Pull requests
+
+Every change comes with a test, and `./test.sh` passes: it runs the tests and requires every line of the package to run. `random_test.bx` compares every search with the plainest one, and a case that showed a mistake belongs in `api_test.bx`. The answers of Rust, Go and PHP are in `testdata/`; [its README](testdata/README.md) says how to write them again. Format with `binx fmt`, and say what changed in the README. A change that touches speed comes with the table of `bench/run.sh` before and after.
+
+For anything bigger than a fix, open an issue first. One pull request per change.
+
+Everything else (how to behave, what makes a good change) is in the [BinX contributing guide](https://github.com/binx-lang/compiler/blob/main/CONTRIBUTING.md).
+
+## License of contributions
+
+This repository is licensed under the [Apache License, Version 2.0](LICENSE). By sending a pull request, you agree that your contribution is licensed the same way (section 5 of the license), including its patent grant. Only send code you wrote yourself, or code whose license allows it.

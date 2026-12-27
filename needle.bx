@@ -1,0 +1,342 @@
+/*
+  needle.bx: finding one word in bytes.
+
+  Going forward:
+    1. blocks.Cursor passes over the blocks that don't have the word's two
+       rarest bytes, and blocks.near finds the pair itself, eight bytes at a
+       time;
+    2. the word is compared where the pair was found;
+    3. when comparing costs too much (a text full of almost-matches, like
+       "aaaaaaab" in a long line of "a"), the rest of the text is read with
+       the Knuth-Morris-Pratt search, which looks at each byte once.
+  So the time grows with the text's length alone, whatever the text and the
+  word are. Going backward is the same without the blocks.
+*/
+
+import blocks
+import edges
+
+// ================================================================ the word
+
+type Needle {
+  // In small letters when capitals don't matter.
+  word: Bytes
+  fold: Bool
+  whole: Bool
+
+  // Characters that also belong to words, beyond letters, digits and `_`.
+  more: List[Int]
+
+  // Where the pair of rare bytes is in the word, and its filter.
+  at: Int
+  filter: List[Int]
+}
+
+/*
+  What a search gives. `found` has the start of each match when `keep` was
+  asked for, and `next` is where to go on after a limit.
+*/
+type Run {
+  found: List[Int]
+  count: Int
+  next: Int
+}
+
+// The bytes with A to Z in small letters.
+fn small(b: Bytes) -> Bytes {
+  var out = b.to_list()
+  for i in 0..out.len() {
+    let c = out[i]
+    if c >= 65 and c <= 90 {
+      out[i] = c + 32
+    }
+  }
+  out.to_bytes()
+}
+
+fn needle(word: Bytes, fold: Bool, whole: Bool, more: List[Int]) -> Needle {
+  if word.len() == 0 {
+    return Needle(word, fold, whole, more, 0, [])
+  }
+  let plain = fold ? small(word) : word
+  let pair = blocks.rarest(plain, fold, 256)
+  Needle(plain, fold, whole, more, pair.at, pair.numbers)
+}
+
+@inline
+private fn low(c: Int) -> Int {
+  c >= 65 and c <= 90 ? c + 32 : c
+}
+
+// How many bytes of the word are at `at`: all of them for a match.
+private fn alike(b: Bytes, at: Int, word: Bytes, fold: Bool) -> Int {
+  let n = word.len()
+  var i = 0
+  if fold {
+    while i < n and low(b.byte(at + i)) == word.byte(i) {
+      i += 1
+    }
+    return i
+  }
+  while i + 8 <= n and b.int64_le(at + i) == word.int64_le(i) {
+    i += 8
+  }
+  while i < n and b.byte(at + i) == word.byte(i) {
+    i += 1
+  }
+  i
+}
+
+// Is the match from `start` to `end` allowed where it is?
+private fn fits(n: Needle, b: Bytes, start: Int, end: Int) -> Bool {
+  not n.whole or edges.opens(b, start, n.more) and edges.closes(b, end, n.more)
+}
+
+// ================================================================ the pair
+
+// The last place from `from` (included) up to `end` (left out) with the
+// filter's pair, or -1: blocks.near going backward.
+private fn near_back(b: Bytes, from: Int, end: Int, filter: List[Int]) -> Int {
+  let ones = 0x0101010101010101
+  let tops = -9187201950435737472
+  let p = filter[0]
+  let q = filter[1]
+  let u = filter[2]
+  let w = filter[3]
+  let gap = filter[4]
+  let n = b.len()
+  var x = end
+
+  while x > from {
+    // Eight at a time while none of them has the pair, then one by one.
+    if x - 8 >= from and x + gap <= n {
+      let d = ((b.int64_le(x - 8) & u) ^ p) | ((b.int64_le(x - 8 + gap) & w) ^ q)
+      if (d -% ones) & (d ^ -1) & tops == 0 {
+        x -= 8
+        continue
+      }
+    }
+    x -= 1
+    if (b.byte(x) & u & 255) == p & 255 and (b.byte(x + gap) & w & 255) == q & 255 {
+      return x
+    }
+  }
+  -1
+}
+
+// ================================================================ one look at each byte
+
+/*
+  For each length of the word's start, how much of its end is also a start:
+  "abab" gives 0 0 1 2, with a 0 before. After a wrong byte, that much is
+  still matched, so no byte of the text is read twice.
+*/
+private fn borders(word: Bytes) -> List[Int] {
+  let n = word.len()
+  var out: List[Int] = [0, 0]
+  var k = 0
+  for i in 1..n {
+    let c = word.byte(i)
+    while k > 0 and word.byte(k) != c {
+      k = out[k]
+    }
+    if word.byte(k) == c {
+      k += 1
+    }
+    out.push(k)
+  }
+  out
+}
+
+// ================================================================ forward
+
+/*
+  The matches that start at `from` or after. `limit` of them at most (-1 for
+  all). With `keep`, where each one starts is noted; without, they're only
+  counted. `overlapping` finds those that share bytes with the one before.
+*/
+fn run(n: Needle, b: Bytes, from: Int, overlapping: Bool, limit: Int, keep: Bool) -> Run {
+  let size = n.word.len()
+  let last = b.len() - size
+  var found: List[Int] = []
+  var count = 0
+  var at = from
+
+  // What comparing has cost, in bytes. Past the budget, KMP takes over.
+  var spent = 0
+  var cursor = blocks.Cursor(from)
+
+  while at <= last and count != limit {
+    // The pair's place for a match that starts at `at` is `n.at` further.
+    cursor.go(b, n.filter, at + n.at)
+    let end = last + n.at + 1
+    let close = cursor.at + 256 < end ? cursor.at + 256 : end
+    let x = blocks.near(b, cursor.at, close, n.filter, 0)
+    if x >= close {
+      at = x - n.at
+      continue
+    }
+
+    let start = x - n.at
+    let same = alike(b, start, n.word, n.fold)
+    spent += same + 8
+    if same == size and fits(n, b, start, start + size) {
+      if keep {
+        found.push(start)
+      }
+      count += 1
+      at = overlapping ? start + 1 : start + size
+      if not overlapping {
+        spent -= same + 8
+      }
+    } else {
+      at = start + 1
+    }
+
+    if spent > 1024 and spent > (at - from) * 4 {
+      break
+    }
+  }
+
+  if at > last or count == limit {
+    return Run(found, count, at)
+  }
+
+  // Knuth-Morris-Pratt, from `at`: `k` bytes of the word are matched.
+  let back = borders(n.word)
+  var k = 0
+  let stop = b.len()
+  while true {
+    at = step(n.word, back, b, at, k, n.fold)
+    if at < 0 {
+      return Run(found, count, stop)
+    }
+    k = back[size]
+    if fits(n, b, at - size, at) {
+      if keep {
+        found.push(at - size)
+      }
+      count += 1
+      if count == limit {
+        return Run(found, count, overlapping ? at - size + 1 : at)
+      }
+      k = overlapping ? k : 0
+    }
+  }
+}
+
+// Reads on from `at` with `k` bytes matched, up to the end of the next match;
+// -1 when there's none.
+private fn step(word: Bytes, back: List[Int], b: Bytes, at: Int, matched: Int, fold: Bool) -> Int {
+  let size = word.len()
+  let first = word.byte(0)
+  var k = matched
+  for i in at..b.len() {
+    let c = fold ? low(b.byte(i)) : b.byte(i)
+    while k > 0 and word.byte(k) != c {
+      k = back[k]
+    }
+    if k > 0 or c == first {
+      k += 1
+      if k == size {
+        return i + 1
+      }
+    }
+  }
+  -1
+}
+
+/*
+  How many times one byte is there: a count for each of eight bytes at a
+  time, added up after every block. `other` is its capital, or the same byte.
+
+  For a byte x, `(x & 127) + 127 | x` has its top bit off only when x is 0,
+  and nothing is carried to the byte beside it.
+*/
+fn count_byte(b: Bytes, c: Int, other: Int) -> Int {
+  let low7 = 0x7F7F7F7F7F7F7F7F
+  let ones = 0x0101010101010101
+  let halves = 0x00FF00FF00FF00FF
+  let p = blocks.eight(c)
+
+  // 0x20 in every byte when a capital counts too, which hides the
+  // difference.
+  let both = blocks.eight(c ^ other)
+  var total = 0
+  for block in b.records(256) {
+    var here = 0
+    for k in 0..32 {
+      let x = (block.int64_le(k * 8) ^ p) & (both ^ -1)
+      here = here +% ((((((x & low7) +% low7) | x) ^ -1) >> 7) & ones)
+    }
+
+    // Each byte is 32 at most: four sums of two, then all of them.
+    let pairs = (here & halves) +% (here >> 8 & halves)
+    total += pairs *% 0x0001000100010001 >> 48 & 0xFFFF
+  }
+  for i in b.len() / 256 * 256..b.len() {
+    let x = b.byte(i)
+    if x == c or x == other {
+      total += 1
+    }
+  }
+  total
+}
+
+// ================================================================ backward
+
+// Where the last match that ends at `end` or before starts, or -1.
+fn last(n: Needle, b: Bytes, end: Int) -> Int {
+  let size = n.word.len()
+  var top = end - size
+  var spent = 0
+  let first = top
+
+  while top >= 0 {
+    let x = near_back(b, n.at, top + n.at + 1, n.filter)
+    if x < 0 {
+      return -1
+    }
+    let start = x - n.at
+    let same = alike(b, start, n.word, n.fold)
+    if same == size and fits(n, b, start, start + size) {
+      return start
+    }
+    spent += same + 8
+    top = start - 1
+    if spent > 1024 and spent > (first - top) * 4 {
+      break
+    }
+  }
+  if top < 0 {
+    return -1
+  }
+
+  // The word backward, against the text read backward.
+  var turned: List[Byte] = []
+  for i in 0..size {
+    turned.push(n.word.byte(size - 1 - i))
+  }
+  let word = turned.to_bytes()
+  let back = borders(word)
+  let fold = n.fold
+  var k = 0
+  var i = top + size
+  while i > 0 {
+    i -= 1
+    let c = fold ? low(b.byte(i)) : b.byte(i)
+    while k > 0 and word.byte(k) != c {
+      k = back[k]
+    }
+    if word.byte(k) == c {
+      k += 1
+    }
+    if k == size {
+      if fits(n, b, i, i + size) {
+        return i
+      }
+      k = back[k]
+    }
+  }
+  -1
+}

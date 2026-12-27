@@ -1,0 +1,4 @@
+bench/data/
+bench/rust/target/
+bench/go/bench-go
+tools/golden-rust/target/

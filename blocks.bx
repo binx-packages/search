@@ -1,0 +1,251 @@
+/*
+  blocks.bx: skipping quickly over text that can't hold a match.
+
+  A filter is two bytes that every match has, a few places apart: a `Q` and
+  a `z` two bytes later. The text is read in blocks of 256 bytes, eight
+  bytes in each calculation, and a block without the pair is passed over.
+  A block that may have it is then looked at closely by whoever asked.
+
+  A filter is five numbers in a list:
+    0  the first byte, eight times
+    1  the second byte, eight times
+    2  a mask for the first (it hides the bit that makes a letter small)
+    3  a mask for the second
+    4  how far apart they are, 0 to 7
+*/
+
+// ================================================================ how rare a byte is
+
+/*
+  How often each byte shows up in English and French text, code and data:
+  0 is the rarest. tools/rarity.py counts them. A wrong guess costs some
+  speed, never a wrong answer.
+*/
+let COMMON = [
+  13, 14, 15, 16, 17, 18, 19, 20, 21, 224, 246, 22, 23, 24, 25, 26,
+  27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42,
+  255, 159, 241, 171, 143, 182, 174, 208, 227, 228, 213, 161, 237, 238, 234, 222,
+  219, 218, 215, 201, 204, 203, 197, 200, 196, 190, 233, 206, 168, 207, 187, 173,
+  181, 194, 178, 179, 186, 185, 169, 167, 170, 189, 160, 152, 211, 195, 175, 183,
+  184, 188, 193, 217, 216, 163, 162, 165, 151, 164, 142, 192, 153, 191, 140, 221,
+  230, 251, 231, 244, 242, 254, 235, 232, 240, 248, 176, 214, 245, 236, 249, 247,
+  239, 199, 250, 252, 253, 243, 229, 225, 220, 226, 180, 210, 202, 209, 139, 43,
+  177, 198, 154, 44, 45, 134, 131, 46, 47, 149, 48, 49, 135, 50, 51, 52,
+  53, 54, 132, 147, 55, 56, 57, 133, 123, 128, 58, 59, 136, 137, 60, 61,
+  172, 62, 144, 124, 63, 64, 129, 138, 157, 205, 148, 155, 65, 66, 67, 145,
+  68, 69, 70, 71, 158, 130, 72, 73, 74, 150, 75, 156, 76, 125, 77, 126,
+  0, 1, 166, 223, 78, 146, 79, 80, 81, 82, 83, 84, 212, 85, 86, 87,
+  88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103,
+  104, 105, 141, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 127,
+  118, 119, 120, 121, 122, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
+]
+
+// ================================================================ making filters
+
+// The byte in all eight bytes of an Int.
+@inline
+fn eight(c: Int) -> Int {
+  c *% 0x0101010101010101
+}
+
+// 0xDF for a letter whose case doesn't matter, else 0xFF.
+@inline
+fn mask_of(c: Int, fold: Bool) -> Int {
+  fold and c >= 97 and c <= 122 ? 0xDF : 0xFF
+}
+
+// Where a filter's first byte is in the word, and its five numbers.
+type Pair {
+  at: Int
+  numbers: List[Int]
+}
+
+/*
+  The two rarest bytes close together among the word's first `within`
+  bytes. A word whose case doesn't matter is given in small letters.
+*/
+fn rarest(word: Bytes, fold: Bool, within: Int) -> Pair {
+  let rank = COMMON
+  let n = word.len() < within ? word.len() : within
+  var first = 0
+  for i in 1..n {
+    if rank[word.byte(i)] < rank[word.byte(first)] {
+      first = i
+    }
+  }
+
+  var second = first
+  for i in 0..n {
+    if i == first or i > first + 7 or i + 7 < first {
+      continue
+    }
+    if second == first or rank[word.byte(i)] < rank[word.byte(second)] {
+      second = i
+    }
+  }
+
+  let a = first < second ? first : second
+  let b = first < second ? second : first
+  let c = word.byte(a)
+  let d = word.byte(b)
+  let u = mask_of(c, fold)
+  let w = mask_of(d, fold)
+  Pair(a, [eight(c & u), eight(d & w), eight(u), eight(w), b - a])
+}
+
+// ================================================================ looking for pairs
+
+/*
+  The blocks, from number `skip` on, that may have one of the filters'
+  pairs: their numbers, `most` of them at most, and last the number of the
+  first block that wasn't looked at.
+
+  A byte x is 0 exactly when `(x - 1) & ~x` has its top bit set, and that
+  works on eight bytes at a time. A borrow can mark the byte after a real
+  one too: that only makes a block worth a closer look.
+*/
+private fn marked(b: Bytes, skip: Int, filters: List[Int], most: Int) -> List[Int] {
+  let ones = 0x0101010101010101
+  let tops = -9187201950435737472
+  let count = filters.len() / 5
+  var out: List[Int] = []
+  var number = 0
+  for block in b.records(256) {
+    if number < skip {
+      number += 1
+      continue
+    }
+    var marks = 0
+    for f in 0..count {
+      let p = filters[f * 5]
+      let q = filters[f * 5 + 1]
+      let u = filters[f * 5 + 2]
+      let w = filters[f * 5 + 3]
+      let gap = filters[f * 5 + 4] & 7
+      for k in 0..31 {
+        let x = ((block.int64_le(k * 8) & u) ^ p) | ((block.int64_le(k * 8 + gap) & w) ^ q)
+        marks = marks | ((x -% ones) & (x ^ -1))
+      }
+
+      // The second byte may be in the next block: only the first is tried.
+      let x = (block.int64_le(248) & u) ^ p
+      marks = marks | ((x -% ones) & (x ^ -1))
+    }
+    if (marks & tops) != 0 {
+      if out.len() == most {
+        out.push(number)
+        return out
+      }
+      out.push(number)
+    }
+    number += 1
+  }
+  out.push(number)
+  out
+}
+
+/*
+  The first place from `from` up to `end` (left out) with filter number `f`'s
+  pair, or `end`. The pair's second byte must be inside the text for all of
+  them.
+*/
+fn near(b: Bytes, from: Int, end: Int, filters: List[Int], f: Int) -> Int {
+  let ones = 0x0101010101010101
+  let tops = -9187201950435737472
+  let p = filters[f * 5]
+  let q = filters[f * 5 + 1]
+  let u = filters[f * 5 + 2]
+  let w = filters[f * 5 + 3]
+  let gap = filters[f * 5 + 4]
+  let n = b.len()
+  var x = from
+  while x < end and x + gap + 8 <= n {
+    let d = ((b.int64_le(x) & u) ^ p) | ((b.int64_le(x + gap) & w) ^ q)
+    var marks = (d -% ones) & (d ^ -1) & tops
+    if marks != 0 {
+      // The lowest mark is the first match.
+      while marks & 128 == 0 {
+        marks = marks >> 8
+        x += 1
+      }
+      return x < end ? x : end
+    }
+    x += 8
+  }
+  while x < end {
+    if (b.byte(x) & u & 255) == p & 255 and (b.byte(x + gap) & w & 255) == q & 255 {
+      return x
+    }
+    x += 1
+  }
+  end
+}
+
+/*
+  Goes over a text from one block that may have a pair to the next.
+
+    var c = blocks.Cursor(from)
+    c.go(b, filters, from)     // c.at: no pair starts in from..c.at
+
+  Blocks are looked for a few at a time, more each time: the first match may
+  be all that's wanted, and each time costs a little for the blocks already
+  passed.
+*/
+type Cursor {
+  // Where the search began.
+  start: Int
+
+  at: Int = 0
+
+  // The next marked blocks, and up to where the text was looked at.
+  found: List[Int] = []
+  next: Int = 0
+  seen: Int = 0
+  most: Int = 1
+
+  /*
+    From `from` on, the start of the next block that may have a pair (or
+    `from` itself, inside one), or of the last bytes, too few for a block.
+    Calls go forward only.
+  */
+  var fn go(self, b: Bytes, filters: List[Int], from: Int) {
+    let whole = b.len() / 256 * 256
+    while true {
+      while self.next < self.found.len() {
+        let place = self.found[self.next]
+        if place + 256 > from {
+          self.at = place > from ? place : from
+          return
+        }
+        self.next += 1
+      }
+      let at = self.seen > from ? self.seen : from
+      if at >= whole {
+        self.at = at
+        return
+      }
+      self.look(b, filters, at)
+    }
+  }
+
+  private var fn look(self, b: Bytes, filters: List[Int], at: Int) {
+    /*
+      The text is read in place from its start, passing over the blocks
+      before `at`: quick, but not free. Far into a text, for a search that
+      began there, a piece is copied instead, until the search has gone far
+      enough for that to be small beside it.
+    */
+    let copied = at > 32_768 and (at - self.start) * 16 < at
+    let base = copied ? at : 0
+    let part = copied ? b.slice(at, at + 4096 < b.len() ? at + 4096 : b.len()) : b
+    var numbers = marked(part, copied ? 0 : at / 256, filters, self.most)
+    self.seen = base + (numbers.pop() ?? 0) * 256
+    var places: List[Int] = []
+    for n in numbers {
+      places.push(base + n * 256)
+    }
+    self.found = places
+    self.next = 0
+    self.most = self.most < 4096 ? self.most * 4 : self.most
+  }
+}

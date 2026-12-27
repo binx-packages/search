@@ -1,0 +1,913 @@
+/*
+  automaton.bx: finding many words in one pass.
+
+  It's the automaton of Aho and Corasick, built on the words written
+  backward, and the text is read backward too, one piece at a time. After
+  reading the byte at place s, the state says which words START at s,
+  because it has seen everything after s. That gives three things:
+
+    - the choice between words that start at the same place (the longest, the
+      first in the list, the shortest) is made once, while building: each
+      state holds its winner;
+    - choosing the matches is then one walk over the starts, in order. No
+      byte is ever read again because a longer word didn't work out in the
+      end, so no text is slow;
+    - a piece needs only the longest word's length of text after it. So four
+      pieces are read side by side, which a processor does almost as fast as
+      one, and a stream is searched the way a text in memory is.
+
+  Contents:
+    - the automaton, and building it
+    - reading a piece of text
+    - which word wins
+    - running over a text
+    - which words are there at all
+*/
+
+import blocks
+import edges
+
+// ================================================================ the automaton
+
+// Which word wins, as numbers: search.Wins in the engine.
+let LONGEST = 0
+let FIRST = 1
+let ENDS_FIRST = 2
+
+/*
+  States are numbered level by level, so the children of a state follow each
+  other, and so do its children's children. The first `rows` states have a
+  row in `table`: the next state for every kind of byte. The others keep
+  only their children and the state to fall back to.
+
+  While reading, a state is a number: where its row starts in `table`, for
+  those with a row, and `table.len()` + n for the others. Rows of states
+  where a word starts come last, from `special` on.
+*/
+type Automaton {
+  // The kind of each of the 256 bytes: 0 for those in no word. A capital
+  // has its small letter's kind when capitals don't matter.
+  kinds: List[Int]
+  kind_count: Int
+
+  table: List[Int]
+  special: Int
+  rows: Int
+
+  // The state each row belongs to.
+  row_state: List[Int]
+
+  // For every state: the kind of byte that leads to it, its first child
+  // (they end where the next state's begin), and where to fall back to, as a
+  // number to read with.
+  kind: List[Int]
+  child: List[Int]
+  fall: List[Int]
+
+  // For every state: the first word that is exactly this state's text (-1
+  // for none), how long that text is, the longest other state where a
+  // word starts too, and the winner among those others (-1 for none).
+  word: List[Int]
+  depth: List[Int]
+  link: List[Int]
+  other: List[Int]
+
+  // For every word: its length, and the next word in the list that is the
+  // same (-1 for none).
+  length: List[Int]
+  twin: List[Int]
+
+  shortest: Int
+  longest: Int
+  wins: Int
+  whole: Bool
+  more: List[Int]
+
+  // The pairs of rare bytes to look for first, if there are few words, and
+  // how far from the start of its word a pair can be.
+  filters: List[Int]
+  nearest: Int
+  farthest: Int
+
+  // The largest piece read at once.
+  piece: Int
+
+  // What it takes in memory, in bytes.
+  fn memory(self) -> Int {
+    let numbers = (
+      self.table.len()
+      + self.row_state.len()
+      + self.kind.len() * 7
+      + self.length.len() * 2
+      + self.kinds.len()
+      + self.filters.len()
+    )
+    numbers * 8
+  }
+}
+
+// How to build one: search.Options explains each.
+type Plan {
+  fold: Bool
+  whole: Bool
+  more: List[Int]
+  wins: Int
+  max_memory: Int
+  table_memory: Int
+  filters: Int
+  piece: Int
+}
+
+// Each state costs seven numbers, and while building two more and the lists' growth.
+let STATE_COST = 128
+
+/*
+  Builds the automaton. The words aren't empty; with `fold` they're in small
+  letters. A word with `skip` keeps its number and is never found. Fails with
+  Invalid when it would take more than `max_memory`.
+*/
+fn build(words: List[Bytes], skip: List[Bool], plan: Plan) -> Automaton! {
+  // All the words in one Bytes, and where each ends.
+  var joined: List[Byte] = []
+  var ends: List[Int] = []
+  var length: List[Int] = []
+  var order: List[Int] = []
+  var shortest = 0
+  var longest = 0
+  for i in 0..words.len() {
+    let w = words[i]
+    length.push(w.len())
+    if not skip[i] {
+      joined.append(w)
+      order.push(i)
+      shortest = shortest == 0 or w.len() < shortest ? w.len() : shortest
+      longest = w.len() > longest ? w.len() : longest
+    }
+    ends.push(joined.len())
+  }
+  let all = joined.to_bytes()
+
+  // ---------------- the kinds of bytes
+
+  var seen: List[Int] = []
+  for i in 0..256 {
+    seen.push(0)
+  }
+  for i in 0..all.len() {
+    seen[all.byte(i)] = 1
+  }
+  var kinds: List[Int] = []
+  var kind_count = 1
+  for i in 0..256 {
+    if seen[i] == 1 {
+      kinds.push(kind_count)
+      kind_count += 1
+    } else {
+      kinds.push(0)
+    }
+  }
+  if plan.fold {
+    for i in 65..91 {
+      kinds[i] = kinds[i + 32]
+    }
+  }
+
+  // ---------------- the states, level by level
+
+  /*
+    A state stands for the words that end the same way: a range of `order`,
+    kept until it's this state's turn. Its children split the range by the
+    byte before.
+  */
+  var twin: List[Int] = []
+  for i in 0..words.len() {
+    twin.push(-1)
+  }
+  var kind = [0]
+  var child: List[Int] = []
+  var word: List[Int] = []
+  var depth = [0]
+  var from = [0]
+  var to = [order.len()]
+  var tally: List[Int] = []
+  for i in 0..257 {
+    tally.push(0)
+  }
+  var sorted = order
+  let most = plan.max_memory / STATE_COST
+
+  var s = 0
+  while s < kind.len() {
+    if kind.len() > most {
+      return Invalid(
+        "search: these words need more memory than max_memory allows ({plan.max_memory} bytes)",
+        { "max_memory": "{plan.max_memory}" },
+      )
+    }
+    let d = depth[s]
+    var a = from[s]
+    let b = to[s]
+    child.push(kind.len())
+
+    // The words that end here leave the range, which starts further then.
+    var here = -1
+    var keep = b
+    for j in 0..b - a {
+      let w = order[b - 1 - j]
+      if length[w] == d {
+        twin[w] = here
+        here = w
+      } else {
+        keep -= 1
+        order[keep] = w
+      }
+    }
+    a = keep
+    word.push(here)
+
+    // The others, sorted by their next byte; the list's order stays among
+    // equal ones.
+    if b - a > 24 {
+      for i in 0..257 {
+        tally[i] = 0
+      }
+      for i in a..b {
+        tally[all.byte(ends[order[i]] - 1 - d) + 1] += 1
+      }
+      for i in 1..257 {
+        tally[i] += tally[i - 1]
+      }
+      for i in a..b {
+        let c = all.byte(ends[order[i]] - 1 - d)
+        sorted[a + tally[c]] = order[i]
+        tally[c] += 1
+      }
+      for i in a..b {
+        order[i] = sorted[i]
+      }
+    } else {
+      for i in a + 1..b {
+        let w = order[i]
+        let c = all.byte(ends[w] - 1 - d)
+        var j = i
+        while j > a and all.byte(ends[order[j - 1]] - 1 - d) > c {
+          order[j] = order[j - 1]
+          j -= 1
+        }
+        order[j] = w
+      }
+    }
+
+    // One child for each byte.
+    var i = a
+    while i < b {
+      let c = all.byte(ends[order[i]] - 1 - d)
+      let start = i
+      while i < b and all.byte(ends[order[i]] - 1 - d) == c {
+        i += 1
+      }
+      kind.push(kinds[c])
+      depth.push(d + 1)
+      from.push(start)
+      to.push(i)
+    }
+    s += 1
+  }
+  let count = kind.len()
+  child.push(count)
+
+  // ---------------- the rows, and where to fall back
+
+  // The table is copied once, in its last order: twice its memory.
+  let left = (plan.max_memory - count * STATE_COST) / 2
+  let room = plan.table_memory < left ? plan.table_memory : left
+  let fit = room / 8 / kind_count
+  let rows = fit < 1 ? 1 : fit < count ? fit : count
+  var table: List[Int] = []
+  var fall = [0]
+  var link = [-1]
+  var other = [-1]
+  for i in 1..count {
+    fall.push(0)
+  }
+
+  s = 0
+  while s < count {
+    let f = fall[s]
+    let first = child[s]
+    let stop = child[s + 1]
+
+    // This state's row is the row of the state it falls back to, with its
+    // own children on top.
+    if s < rows {
+      for k in 0..kind_count {
+        table.push(s == 0 ? 0 : table[f * kind_count + k])
+      }
+    }
+    for c in first..stop {
+      let k = kind[c]
+      if s == 0 {
+        fall[c] = 0
+        table[k] = c
+      } else if s < rows {
+        fall[c] = table[f * kind_count + k]
+        table[s * kind_count + k] = c
+      } else {
+        // The first of the states it falls back to that has such a child.
+        var g = f
+        var next = -1
+        while next < 0 {
+          if g < rows {
+            next = table[g * kind_count + k]
+          } else {
+            for h in child[g]..child[g + 1] {
+              if kind[h] == k {
+                next = h
+              }
+            }
+            g = fall[g]
+          }
+        }
+        fall[c] = next
+      }
+    }
+
+    // The words that start here too and are shorter. For whole words, what
+    // follows them is known: it's in this state's own text.
+    if s > 0 {
+      var next = link[f]
+      if word[f] >= 0 {
+        let end = ends[order[to[s] - 1]]
+        let after = end - depth[s] + depth[f]
+        if not plan.whole or edges.closes(all.slice(after, after + 4 < end ? after + 4 : end), 0, plan.more) {
+          next = f
+        }
+      }
+      link.push(next)
+      if next < 0 {
+        other.push(-1)
+      } else {
+        let nearer = word[next]
+        let further = other[next]
+        other.push(if further < 0 {
+          nearer
+        } else if plan.wins == 0 {
+          nearer
+        } else if plan.wins == 1 {
+          nearer < further ? nearer : further
+        } else {
+          further
+        })
+      }
+    }
+    s += 1
+  }
+
+  // ---------------- the rows in their last order, special ones at the end
+
+  var row_state: List[Int] = []
+  for i in 0..rows {
+    if word[i] < 0 and link[i] < 0 {
+      row_state.push(i)
+    }
+  }
+  let special = row_state.len() * kind_count
+  for i in 0..rows {
+    if word[i] >= 0 or link[i] >= 0 {
+      row_state.push(i)
+    }
+  }
+  var number: List[Int] = []
+  for i in 0..rows {
+    number.push(0)
+  }
+  for r in 0..rows {
+    number[row_state[r]] = r * kind_count
+  }
+  let size = rows * kind_count
+  var final: List[Int] = []
+  for r in 0..rows {
+    let row = row_state[r] * kind_count
+    for k in 0..kind_count {
+      let next = table[row + k]
+      final.push(next < rows ? number[next] : size + next)
+    }
+  }
+  for i in 0..count {
+    let next = fall[i]
+    fall[i] = next < rows ? number[next] : size + next
+  }
+
+  let pairs = choose_filters(words, skip, plan)
+  Automaton(
+    kinds: kinds,
+    kind_count: kind_count,
+    table: final,
+    special: special,
+    rows: rows,
+    row_state: row_state,
+    kind: kind,
+    child: child,
+    fall: fall,
+    word: word,
+    depth: depth,
+    link: link,
+    other: other,
+    length: length,
+    twin: twin,
+    shortest: shortest,
+    longest: longest,
+    wins: plan.wins,
+    whole: plan.whole,
+    more: plan.more,
+    filters: pairs.numbers,
+    nearest: pairs.nearest,
+    farthest: pairs.farthest,
+    piece: plan.piece > longest ? plan.piece : longest,
+  )
+}
+
+type Filters {
+  numbers: List[Int]
+  nearest: Int
+  farthest: Int
+}
+
+/*
+  A pair of rare bytes for each word, shared between words when it can be. No
+  filters when they'd be more than the plan's number: reading every byte is
+  faster then.
+*/
+private fn choose_filters(words: List[Bytes], skip: List[Bool], plan: Plan) -> Filters {
+  let none_at_all = Filters([], 0, 0)
+  var numbers: List[Int] = []
+  var nearest = -1
+  var farthest = 0
+  for i in 0..words.len() {
+    if skip[i] {
+      continue
+    }
+    let w = words[i]
+
+    // Does a pair that's already there do for this word?
+    var at = -1
+    for f in 0..numbers.len() / 5 {
+      let gap = numbers[f * 5 + 4]
+      for x in 0..(w.len() < 32 ? w.len() : 32) - gap {
+        let c = w.byte(x) & numbers[f * 5 + 2] & 255
+        let d = w.byte(x + gap) & numbers[f * 5 + 3] & 255
+        if at < 0 and c == numbers[f * 5] & 255 and d == numbers[f * 5 + 1] & 255 {
+          at = x
+        }
+      }
+      if at >= 0 {
+        break
+      }
+    }
+
+    if at < 0 {
+      if numbers.len() / 5 >= plan.filters {
+        return none_at_all
+      }
+      let pair = blocks.rarest(w, plan.fold, 32)
+      at = pair.at
+      for n in pair.numbers {
+        numbers.push(n)
+      }
+    }
+    nearest = nearest < 0 or at < nearest ? at : nearest
+    farthest = at > farthest ? at : farthest
+  }
+  Filters(numbers, nearest, farthest)
+}
+
+// ================================================================ reading a piece
+
+/*
+  Where words start from `low` up to `high` (left out): the place and the
+  state, two numbers for each, in the text's order. Whether they're whole
+  words isn't looked at yet.
+*/
+private fn sweep(a: Automaton, b: Bytes, low: Int, high: Int) -> List[Int] {
+  let lane = (high - low) / 4
+  if a.rows < a.word.len() {
+    return sweep_fallback(a, b, low, high)
+  }
+  if lane < 256 or lane < a.longest {
+    return sweep_one(a, b, low, high)
+  }
+  var out = sweep_four(a, b, low, lane)
+  if low + lane * 4 < high {
+    for x in sweep_one(a, b, low + lane * 4, high) {
+      out.push(x)
+    }
+  }
+  out
+}
+
+// The state after reading what follows `high`, as much as the longest word
+// needs. For automatons where every state has a row.
+private fn warm(a: Automaton, b: Bytes, high: Int) -> Int {
+  let table = a.table
+  let kinds = a.kinds
+  let end = high + a.longest - 1
+  var i = end < b.len() ? end : b.len()
+  var s = 0
+  while i > high {
+    i -= 1
+    s = table[s + kinds[b.byte(i)]]
+  }
+  s
+}
+
+private fn sweep_one(a: Automaton, b: Bytes, low: Int, high: Int) -> List[Int] {
+  let table = a.table
+  let kinds = a.kinds
+  let special = a.special
+  var backward: List[Int] = []
+  var s = warm(a, b, high)
+  var i = high
+  while i > low {
+    i -= 1
+    s = table[s + kinds[b.byte(i)]]
+    if s >= special {
+      backward.push(s)
+      backward.push(i)
+    }
+  }
+  turned(a, backward)
+}
+
+/*
+  Four pieces of `size` bytes side by side. Each step waits for the memory it
+  reads: four that don't wait for each other take little more time than one.
+*/
+private fn sweep_four(a: Automaton, b: Bytes, low: Int, size: Int) -> List[Int] {
+  let table = a.table
+  let kinds = a.kinds
+  let special = a.special
+  let low1 = low + size
+  let low2 = low1 + size
+  let low3 = low2 + size
+  var out0: List[Int] = []
+  var out1: List[Int] = []
+  var out2: List[Int] = []
+  var out3: List[Int] = []
+  var s0 = warm(a, b, low1)
+  var s1 = warm(a, b, low2)
+  var s2 = warm(a, b, low3)
+  var s3 = warm(a, b, low3 + size)
+  var i = size
+  while i > 0 {
+    i -= 1
+    s0 = table[s0 +% kinds[b.byte(low + i)]]
+    s1 = table[s1 +% kinds[b.byte(low1 + i)]]
+    s2 = table[s2 +% kinds[b.byte(low2 + i)]]
+    s3 = table[s3 +% kinds[b.byte(low3 + i)]]
+    if s0 >= special or s1 >= special or s2 >= special or s3 >= special {
+      if s0 >= special {
+        out0.push(s0)
+        out0.push(low + i)
+      }
+      if s1 >= special {
+        out1.push(s1)
+        out1.push(low1 + i)
+      }
+      if s2 >= special {
+        out2.push(s2)
+        out2.push(low2 + i)
+      }
+      if s3 >= special {
+        out3.push(s3)
+        out3.push(low3 + i)
+      }
+    }
+  }
+  if out0.len() + out1.len() + out2.len() + out3.len() == 0 {
+    return []
+  }
+  var out = turned(a, out0)
+  for part in [out1, out2, out3] {
+    for x in turned(a, part) {
+      out.push(x)
+    }
+  }
+  out
+}
+
+// (state's row, place) backward, to (place, state) forward.
+private fn turned(a: Automaton, backward: List[Int]) -> List[Int] {
+  var out: List[Int] = []
+  var i = backward.len()
+  while i > 0 {
+    i -= 2
+    out.push(backward[i + 1])
+    out.push(a.row_state[backward[i] / a.kind_count])
+  }
+  out
+}
+
+/*
+  For automatons where only the first states have a row. A state without one
+  looks among its children, then falls back; each fall undoes a step made
+  before, so the time still grows with the text alone.
+*/
+private fn sweep_fallback(a: Automaton, b: Bytes, low: Int, high: Int) -> List[Int] {
+  let table = a.table
+  let kinds = a.kinds
+  let special = a.special
+  let size = table.len()
+  let kind = a.kind
+  let child = a.child
+  let fall = a.fall
+  let word = a.word
+  let link = a.link
+  var backward: List[Int] = []
+  let end = high + a.longest - 1
+  var i = end < b.len() ? end : b.len()
+  var s = 0
+  while i > low {
+    i -= 1
+    let k = kinds[b.byte(i)]
+    var next = -1
+    while next < 0 and s >= size {
+      let state = s - size
+      for c in child[state]..child[state + 1] {
+        if kind[c] == k {
+          next = size + c
+          break
+        }
+      }
+      if next < 0 {
+        s = fall[state]
+      }
+    }
+    s = next < 0 ? table[s + k] : next
+    if s >= special and i < high {
+      if s >= size {
+        let state = s - size
+        if word[state] >= 0 or link[state] >= 0 {
+          backward.push(state)
+          backward.push(i)
+        }
+      } else {
+        backward.push(a.row_state[s / a.kind_count])
+        backward.push(i)
+      }
+    }
+  }
+  var out: List[Int] = []
+  var j = backward.len()
+  while j > 0 {
+    j -= 2
+    out.push(backward[j + 1])
+    out.push(backward[j])
+  }
+  out
+}
+
+// ================================================================ which word wins
+
+// The word that wins among those that start at `at`, or -1 when none may.
+private fn winner(a: Automaton, b: Bytes, at: Int, state: Int) -> Int {
+  let own = a.word[state]
+  let other = a.other[state]
+  if a.whole and not edges.opens(b, at, a.more) {
+    return -1
+  }
+  if own < 0 or a.whole and not edges.closes(b, at + a.depth[state], a.more) {
+    return other
+  }
+  if other < 0 or a.wins == 0 {
+    return own
+  }
+  if a.wins == 1 {
+    return own < other ? own : other
+  }
+  other
+}
+
+// ================================================================ running over a text
+
+/*
+  What a run gives: `found` has the start and the word's number for each
+  match, when `keep` was asked for. Every match that starts before `next` has
+  been decided.
+*/
+type Run {
+  found: List[Int]
+  count: Int
+  next: Int
+}
+
+/*
+  The matches that start at `from` or after: `limit` of them at most (-1 for
+  all). With `overlapping`, every word everywhere, else those that win.
+  Without `done`, more text will follow: only the starts that have the
+  longest word's length after them are decided (and the character after it,
+  for whole words).
+*/
+fn run(a: Automaton, b: Bytes, from: Int, overlapping: Bool, limit: Int, keep: Bool, done: Bool) -> Run {
+  var found: List[Int] = []
+  var count = 0
+  let last = done ? b.len() - a.shortest : b.len() - a.longest - (a.whole ? 4 : 0)
+  var at = from
+
+  // The first piece is small: the match may be near. The next ones grow.
+  var size = 512
+
+  // The filter is left when it lets too much through.
+  var filtering = a.filters.len() > 0 and (overlapping or a.wins != 2)
+  var read = 0
+  var cursor = blocks.Cursor(from)
+
+  while a.longest > 0 and at <= last and count != limit {
+    var low = at
+    var high = at + size
+    if filtering {
+      cursor.go(b, a.filters, at + a.nearest)
+      let place = first_pair(b, a.filters, cursor.at, cursor.at + 256)
+      if place == cursor.at + 256 {
+        at = place - a.nearest <= last ? place - a.nearest : last + 1
+        read += 64
+        continue
+      }
+
+      // Only the starts that this pair can have.
+      low = place - a.farthest > at ? place - a.farthest : at
+      high = place + 1 - a.nearest
+      read += high - low + a.longest + 64
+      if read > 4096 and read * 3 > high - from {
+        filtering = false
+      }
+    }
+    high = high > last + 1 ? last + 1 : high
+    if low >= high {
+      at = high > at ? high : at + 1
+      continue
+    }
+
+    let starts = sweep(a, b, low, high)
+    var i = 0
+    while i < starts.len() and count != limit {
+      let place = starts[i]
+      let state = starts[i + 1]
+      i += 2
+      if place < at {
+        continue
+      }
+
+      if overlapping {
+        for w in all_at(a, b, place, state) {
+          if keep {
+            found.push(place)
+            found.push(w)
+          }
+          count += 1
+        }
+        at = place + 1
+        continue
+      }
+
+      var w = winner(a, b, place, state)
+      if w < 0 {
+        continue
+      }
+      var start = place
+      var end = place + a.length[w]
+
+      // A word that starts later may end sooner.
+      if a.wins == 2 {
+        while i < starts.len() and starts[i] < end {
+          let v = winner(a, b, starts[i], starts[i + 1])
+          if v >= 0 and starts[i] + a.length[v] < end {
+            w = v
+            start = starts[i]
+            end = start + a.length[v]
+          }
+          i += 2
+        }
+        if end > high and (high <= last or not done) {
+          // Not read far enough to know: again from here, further.
+          if high > last {
+            return Run(found, count, place)
+          }
+          at = place
+          size = end - place > size ? end - place : size
+          high = place
+          break
+        }
+      }
+
+      if keep {
+        found.push(start)
+        found.push(w)
+      }
+      count += 1
+      at = end
+    }
+
+    if count != limit and high > at {
+      at = high
+    }
+    size = size * 4 < a.piece ? size * 4 : a.piece > size ? a.piece : size
+  }
+  Run(found, count, at)
+}
+
+// The first place from `from` up to `end` with a pair of any filter, or `end`.
+private fn first_pair(b: Bytes, filters: List[Int], from: Int, end: Int) -> Int {
+  var first = end
+  for f in 0..filters.len() / 5 {
+    let inside = b.len() - filters[f * 5 + 4]
+    let stop = first < inside ? first : inside
+    let x = blocks.near(b, from, stop, filters, f)
+    first = x < stop ? x : first
+  }
+  first
+}
+
+// Every word that starts at `at`, the shortest first. (The same word twice
+// in the list is there twice.)
+private fn all_at(a: Automaton, b: Bytes, at: Int, state: Int) -> List[Int] {
+  if a.whole and not edges.opens(b, at, a.more) {
+    return []
+  }
+  var states: List[Int] = []
+  var s = state
+  if a.word[s] < 0 or a.whole and not edges.closes(b, at + a.depth[s], a.more) {
+    s = a.link[s]
+  }
+  while s >= 0 {
+    states.push(s)
+    s = a.link[s]
+  }
+  states.reverse()
+  var out: List[Int] = []
+  for s in states {
+    var w = a.word[s]
+    while w >= 0 {
+      out.push(w)
+      w = a.twin[w]
+    }
+  }
+  out
+}
+
+// ================================================================ which words are there
+
+/*
+  For each word, where it first starts, or -1. Each state is looked at once,
+  so a text where the same words come again and again costs no more.
+*/
+fn present(a: Automaton, b: Bytes) -> List[Int] {
+  var first: List[Int] = []
+  for i in 0..a.length.len() {
+    first.push(-1)
+  }
+  var visited: List[Bool] = []
+  for i in 0..a.word.len() {
+    visited.push(false)
+  }
+  if a.longest == 0 {
+    return first
+  }
+
+  let last = b.len() - a.shortest
+  var at = 0
+  while at <= last {
+    let high = at + a.piece < last + 1 ? at + a.piece : last + 1
+    let starts = sweep(a, b, at, high)
+    for i in 0..starts.len() / 2 {
+      let place = starts[i * 2]
+      let state = starts[i * 2 + 1]
+      if a.whole and not edges.opens(b, place, a.more) {
+        continue
+      }
+      var s = state
+      if a.word[s] < 0 or a.whole and not edges.closes(b, place + a.depth[s], a.more) {
+        s = a.link[s]
+      }
+      while s >= 0 and not visited[s] {
+        visited[s] = true
+        var w = a.word[s]
+        while w >= 0 {
+          first[w] = place
+          w = a.twin[w]
+        }
+        s = a.link[s]
+      }
+    }
+    at = high
+  }
+  first
+}
+
+// The word that wins at `at` alone, or -1.
+fn winner_at(a: Automaton, b: Bytes, at: Int) -> Int {
+  if a.longest == 0 or at < 0 or at >= b.len() {
+    return -1
+  }
+  let starts = sweep(a, b, at, at + 1)
+  starts.len() == 0 ? -1 : winner(a, b, at, starts[1])
+}

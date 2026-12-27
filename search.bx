@@ -1,0 +1,1650 @@
+/*
+  search: finding text in text, fast. One word, a few characters, or
+  thousands of words in one pass; replacing them, splitting on them, and
+  doing it on a stream or a file too big for memory.
+
+  Positions are bytes, as everywhere in BinX: `text.slice(m.start, m.end)` is
+  the match. A word that is text never matches inside a letter of a text, so
+  replacing never cuts one.
+
+  Contents:
+    - in one line: contains_any, contains_all, replace, fill, highlight...
+    - options, and a match
+    - one word: Finder
+    - some characters: Chars
+    - many words: Words
+    - pieces that arrive one by one: Stream and Replacer
+
+  The searches themselves are in needle.bx (one word), automaton.bx (many)
+  and blocks.bx (passing over text that can't match).
+*/
+
+import automaton
+import blocks
+import edges
+import needle
+
+// ================================================================ in one line: is it there?
+
+/*
+  Does the text have any of these words? contains_any(comment, ["casino",
+  "loterie"]). An empty word is never found. For many texts, build the words
+  once: search.words(list).
+*/
+fn contains_any(text: String, words: List[String]) -> Bool {
+  if words.len() <= 8 {
+    for w in words {
+      if w.len() > 0 and has(text, w) {
+        return true
+      }
+    }
+    return false
+  }
+  must(some_of(words)).contains(text)
+}
+
+// Does the text have all of these words? An empty one is never found, so
+// it makes the answer false.
+fn contains_all(text: String, words: List[String]) -> Bool {
+  if words.contains("") {
+    return false
+  }
+  if words.len() <= 8 {
+    for w in words {
+      if not has(text, w) {
+        return false
+      }
+    }
+    return true
+  }
+  must(words).contains_all(text)
+}
+
+// The built-in `contains` is the quickest for a short text. In a long one
+// full of almost-matches it's slow, and a Finder isn't.
+private fn has(text: String, word: String) -> Bool {
+  if text.len() <= 1024 {
+    return text.contains(word)
+  }
+  needle.run(plain(word), text.to_bytes(), 0, false, 1, false).count > 0
+}
+
+// The words that aren't empty.
+private fn some_of(words: List[String]) -> List[String] {
+  if not words.contains("") {
+    return words
+  }
+  var out: List[String] = []
+  for w in words {
+    if w.len() > 0 {
+      out.push(w)
+    }
+  }
+  out
+}
+
+// Does the text start with any of these?
+fn starts_with_any(text: String, starts: List[String]) -> Bool {
+  for s in starts {
+    if s.len() > 0 and text.starts_with(s) {
+      return true
+    }
+  }
+  false
+}
+
+// Does the text end with any of these?
+fn ends_with_any(text: String, ends: List[String]) -> Bool {
+  for e in ends {
+    if e.len() > 0 and text.ends_with(e) {
+      return true
+    }
+  }
+  false
+}
+
+// ================================================================ in one line: where?
+
+private fn plain(word: String) -> needle.Needle {
+  needle.needle(word.to_bytes(), false, false, [])
+}
+
+// Where the word is first, from byte `from` on. (From the start of the text,
+// `text.find(word)` is built in.)
+fn find_from(text: String, word: String, from: Int) -> Int? {
+  finder(word).find_from(text, from)
+}
+
+// Where the word is last.
+fn find_last(text: String, word: String) -> Int? {
+  finder(word).find_last(text)
+}
+
+// Everywhere the word is, from left to right, without sharing bytes.
+fn find_all(text: String, word: String) -> List[Int] {
+  finder(word).find_all(text)
+}
+
+// How many times the word is there: count("banana", "an") is 2.
+fn count(text: String, word: String) -> Int {
+  finder(word).count(text)
+}
+
+// What comes before the first `mark`; the whole text when it isn't there.
+fn before(text: String, mark: String) -> String {
+  match finder(mark).find(text) {
+    some(i) -> text.slice(0, i)
+    none -> text
+  }
+}
+
+// What comes before the last `mark`; the whole text when it isn't there.
+fn before_last(text: String, mark: String) -> String {
+  match finder(mark).find_last(text) {
+    some(i) -> text.slice(0, i)
+    none -> text
+  }
+}
+
+// What comes after the first `mark`; the whole text when it isn't there.
+fn after(text: String, mark: String) -> String {
+  match finder(mark).find(text) {
+    some(i) -> text.slice(i + mark.len(), text.len())
+    none -> text
+  }
+}
+
+// What comes after the last `mark`; the whole text when it isn't there.
+fn after_last(text: String, mark: String) -> String {
+  match finder(mark).find_last(text) {
+    some(i) -> text.slice(i + mark.len(), text.len())
+    none -> text
+  }
+}
+
+// What's between the first `open` and the next `close`: between("[Laval]
+// QC", "[", "]") is "Laval". None when one of them isn't there.
+fn between(text: String, open: String, close: String) -> String? {
+  let from = match finder(open).find(text) {
+    some(i) -> i + open.len()
+    none -> return none
+  }
+  match finder(close).find_from(text, from) {
+    some(i) -> text.slice(from, i)
+    none -> none
+  }
+}
+
+// ================================================================ in one line: replacing
+
+/*
+  Replaces each key by its value, in one pass: what's put in is never
+  replaced again, and the longest key wins. It's PHP's strtr with an array.
+  An empty key is left out. Past 256 MB of keys it stops with a panic: with
+  a list somebody sent, use `words`, which fails instead.
+*/
+fn replace(text: String, pairs: Map[String, String]) -> String {
+  var keys: List[String] = []
+  var with: List[Bytes] = []
+  for k in pairs.keys() {
+    if k.len() > 0 {
+      keys.push(k)
+      with.push((pairs[k] ?? "").to_bytes())
+    }
+  }
+  if keys.len() == 0 {
+    return text
+  }
+  text_of(put(must(keys).engine, text.to_bytes(), with, false))
+}
+
+// Replaces the word's first place.
+fn replace_first(text: String, word: String, with: String) -> String {
+  finder(word).replace_n(text, with, 1)
+}
+
+// Replaces the word's last place.
+fn replace_last(text: String, word: String, with: String) -> String {
+  finder(word).replace_last(text, with)
+}
+
+// Takes these words out of the text.
+fn remove(text: String, words: List[String]) -> String {
+  let some = some_of(words)
+  some.len() == 0 ? text : must(some).remove(text)
+}
+
+/*
+  Puts values where their names are: fill('Bonjour {name}!', {"name":
+  "Ana"}). In one pass, so a value with `{city}` in it is left as it is. A
+  name without a value stays in the text.
+*/
+fn fill(text: String, values: Map[String, String]) -> String {
+  fill_with(text, values, '{', '}')
+}
+
+// `fill` with other marks around the names: fill_with(text, values, ":", "")
+// for Laravel's ":name".
+fn fill_with(text: String, values: Map[String, String], open: String, close: String) -> String {
+  var pairs: Map[String, String] = {}
+  for k in values.keys() {
+    pairs["{open}{k}{close}"] = values[k] ?? ""
+  }
+  replace(text, pairs)
+}
+
+/*
+  The text as HTML, with these words in <mark>: everything else in it is
+  escaped, so a visitor's text and words are safe. Capitals don't matter.
+*/
+@trusted(html)
+fn highlight(text: String, words: List[String]) -> String {
+  any_case(words).highlight(text)
+}
+
+/*
+  A piece of the text around the first of these words, 100 characters on
+  each side, with "..." where it's cut; none when no word is there. Capitals
+  don't matter.
+*/
+fn excerpt(text: String, words: List[String]) -> String? {
+  any_case(words).excerpt(text)
+}
+
+private fn any_case(words: List[String]) -> Words {
+  must_with(some_of(words), Options(ignore_case: true))
+}
+
+// ================================================================ options
+
+// Which word wins when several match in the same place.
+enum Wins {
+  // The one that starts first; of those, the longest. PHP's strtr.
+  Longest
+
+  // The one that starts first; of those, the first in the list. Go's
+  // strings.NewReplacer.
+  FirstInList
+
+  // The one that ends first: it's known as soon as its last byte is there.
+  EndsFirst
+}
+
+type Options {
+  // A to Z match a to z. Other letters match only themselves: É isn't é.
+  ignore_case: Bool = false
+
+  // Only whole words: "Laval" isn't found in "Lavallois".
+  whole_words: Bool = false
+
+  // Characters that belong to words, beyond letters, digits and `_`: with
+  // "-", "Saint" isn't a whole word in "Saint-Laurent".
+  word_chars: String = ""
+
+  // Which word wins, for `words`.
+  wins: Wins = Longest
+
+  // The most memory building the words may take, in bytes (256 MB).
+  // Past it, building fails with Invalid.
+  max_memory: Int = 268_435_456
+
+  // How much of it the fast table may take (16 MB). When the words need
+  // more, their rarer states go in a smaller, slower form.
+  table_memory: Int = 16_777_216
+
+  // With this many pairs of rare bytes or fewer to look for, text without
+  // them is passed over quickly. 0 turns it off.
+  rare_pairs: Int = 8
+
+  // How many bytes are searched at once, at most.
+  piece: Int = 65_536
+}
+
+// ================================================================ a match
+
+/*
+  Where a word was found: from byte `start` up to `end` (left out). `index`
+  is the word's place in the list.
+*/
+type Match {
+  start: Int
+  end: Int
+  index: Int
+
+  // How many bytes it has.
+  fn len(self) -> Int {
+    self.end - self.start
+  }
+
+  // The match in the text it was found in.
+  fn of(self, text: String) -> String {
+    text.slice(self.start, self.end)
+  }
+
+  // The match in the bytes it was found in.
+  fn of_bytes(self, data: Bytes) -> Bytes {
+    data.slice(self.start, self.end)
+  }
+}
+
+// ================================================================ putting text together
+
+/*
+  `b` with some parts replaced: `cuts` has three numbers for each, its
+  start, its end, and which of `with` goes there.
+*/
+private fn patched(b: Bytes, cuts: List[Int], with: List[Bytes]) -> Bytes {
+  var out: List[Byte] = []
+  var at = 0
+  var i = 0
+  while i < cuts.len() {
+    let start = cuts[i]
+    if start - at < 32 {
+      while at < start {
+        out.push(b.byte(at))
+        at += 1
+      }
+    } else {
+      out.append(b.slice(at, start))
+    }
+    let new = with[cuts[i + 2]]
+    if new.len() < 32 {
+      for k in 0..new.len() {
+        out.push(new.byte(k))
+      }
+    } else {
+      out.append(new)
+    }
+    at = cuts[i + 1]
+    i += 3
+  }
+  out.append(b.slice(at, b.len()))
+  out.to_bytes()
+}
+
+// Bytes that are known to be text.
+private fn text_of(b: Bytes) -> String {
+  b.to_string() ?? panic("search: a match cut a letter")
+}
+
+// The pieces between cuts of `size` bytes that start at `places`.
+private fn pieces(text: String, places: List[Int], size: Int) -> List[String] {
+  var out: List[String] = []
+  var at = 0
+  for p in places {
+    out.push(text.slice(at, p))
+    at = p + size
+  }
+  out.push(text.slice(at, text.len()))
+  out
+}
+
+// How many characters there are from byte `from` up to `to`.
+private fn characters(b: Bytes, from: Int, to: Int) -> Int {
+  var n = 0
+  for i in from..to {
+    n += b.byte(i) & 192 != 128 ? 1 : 0
+  }
+  n
+}
+
+// ================================================================ one word
+
+/*
+  Both sides of a word: cut("ana@example.com") with the finder of "@" gives
+  "ana" and "example.com".
+*/
+type Cut {
+  before: String
+  after: String
+}
+
+/*
+  One word, ready to be looked for in many texts. An empty word is found
+  before every character and at the end, as in Go and Rust.
+*/
+type Finder {
+  needle: needle.Needle
+
+  // A word that isn't UTF-8 is never found in a String.
+  is_text: Bool
+
+  // ---------------- where it is
+
+  // Is it there?
+  fn contains(self, text: String) -> Bool {
+    self.is_text and self.contains_bytes(text.to_bytes())
+  }
+
+  fn contains_bytes(self, data: Bytes) -> Bool {
+    self.needle.word.len() == 0 or needle.run(self.needle, data, 0, false, 1, false).count > 0
+  }
+
+  // Where it is first.
+  fn find(self, text: String) -> Int? {
+    self.find_from(text, 0)
+  }
+
+  fn find_bytes(self, data: Bytes) -> Int? {
+    self.find_from_bytes(data, 0)
+  }
+
+  // Where it is first, from byte `from` on.
+  fn find_from(self, text: String, from: Int) -> Int? {
+    self.is_text ? self.find_from_bytes(text.to_bytes(), from) : none
+  }
+
+  fn find_from_bytes(self, data: Bytes, from: Int) -> Int? {
+    self.places(data, from, false, 1).first()
+  }
+
+  // Where it is last.
+  fn find_last(self, text: String) -> Int? {
+    self.find_last_before(text, text.len())
+  }
+
+  fn find_last_bytes(self, data: Bytes) -> Int? {
+    self.find_last_before_bytes(data, data.len())
+  }
+
+  // The last one that ends at byte `end` or before.
+  fn find_last_before(self, text: String, end: Int) -> Int? {
+    self.is_text ? self.find_last_before_bytes(text.to_bytes(), end) : none
+  }
+
+  fn find_last_before_bytes(self, data: Bytes, end: Int) -> Int? {
+    var stop = end > data.len() ? data.len() : end
+    if self.needle.word.len() == 0 {
+      while stop > 0 and stop < data.len() and data.byte(stop) & 192 == 128 {
+        stop -= 1
+      }
+      return stop < 0 ? none : stop
+    }
+    let at = needle.last(self.needle, data, stop)
+    at < 0 ? none : at
+  }
+
+  // Everywhere it is, from left to right, without sharing bytes: "aa" is
+  // twice in "aaaa".
+  fn find_all(self, text: String) -> List[Int] {
+    self.is_text ? self.find_all_bytes(text.to_bytes()) : []
+  }
+
+  fn find_all_bytes(self, data: Bytes) -> List[Int] {
+    self.places(data, 0, false, -1)
+  }
+
+  // Everywhere it is, those that share bytes too: "aa" is three times in
+  // "aaaa".
+  fn find_overlapping(self, text: String) -> List[Int] {
+    self.is_text ? self.find_overlapping_bytes(text.to_bytes()) : []
+  }
+
+  fn find_overlapping_bytes(self, data: Bytes) -> List[Int] {
+    self.places(data, 0, true, -1)
+  }
+
+  // How many times it is there, without sharing bytes.
+  fn count(self, text: String) -> Int {
+    self.is_text ? self.count_bytes(text.to_bytes()) : 0
+  }
+
+  fn count_bytes(self, data: Bytes) -> Int {
+    self.tally(data, false)
+  }
+
+  // How many times it is there, those that share bytes too.
+  fn count_overlapping(self, text: String) -> Int {
+    self.is_text ? self.count_overlapping_bytes(text.to_bytes()) : 0
+  }
+
+  fn count_overlapping_bytes(self, data: Bytes) -> Int {
+    self.tally(data, true)
+  }
+
+  private fn tally(self, data: Bytes, overlapping: Bool) -> Int {
+    let n = self.needle
+    if n.word.len() == 0 {
+      return characters(data, 0, data.len()) + 1
+    }
+    if n.word.len() == 1 and not n.whole {
+      let c = n.word.byte(0)
+      return needle.count_byte(data, c, n.fold and c >= 97 and c <= 122 ? c - 32 : c)
+    }
+    needle.run(n, data, 0, overlapping, -1, false).count
+  }
+
+  private fn places(self, data: Bytes, from: Int, overlapping: Bool, limit: Int) -> List[Int] {
+    let start = from < 0 ? 0 : from
+    if self.needle.word.len() > 0 {
+      return needle.run(self.needle, data, start, overlapping, limit, true).found
+    }
+    var out: List[Int] = []
+    for i in start..data.len() + 1 {
+      if out.len() == limit {
+        break
+      }
+      if i == data.len() or data.byte(i) & 192 != 128 {
+        out.push(i)
+      }
+    }
+    out
+  }
+
+  // ---------------- replacing
+
+  // Every place replaced by `with`.
+  fn replace(self, text: String, with: String) -> String {
+    self.replace_n(text, with, -1)
+  }
+
+  // The first `n` places replaced (-1 for all).
+  fn replace_n(self, text: String, with: String, n: Int) -> String {
+    self.is_text ? text_of(self.replace_n_bytes(text.to_bytes(), with.to_bytes(), n)) : text
+  }
+
+  fn replace_bytes(self, data: Bytes, with: Bytes) -> Bytes {
+    self.replace_n_bytes(data, with, -1)
+  }
+
+  fn replace_n_bytes(self, data: Bytes, with: Bytes, n: Int) -> Bytes {
+    var cuts: List[Int] = []
+    for p in self.places(data, 0, false, n) {
+      cuts.push(p)
+      cuts.push(p + self.needle.word.len())
+      cuts.push(0)
+    }
+    cuts.len() == 0 ? data : patched(data, cuts, [with])
+  }
+
+  // The last place replaced.
+  fn replace_last(self, text: String, with: String) -> String {
+    match self.find_last(text) {
+      some(i) -> "{text.slice(0, i)}{with}{text.slice(i + self.needle.word.len(), text.len())}"
+      none -> text
+    }
+  }
+
+  // ---------------- splitting
+
+  // The pieces between the places it is: one more than there are places.
+  fn split(self, text: String) -> List[String] {
+    self.split_n(text, -1)
+  }
+
+  // At most `n` pieces: the last one has the rest of the text (-1 for all).
+  fn split_n(self, text: String, n: Int) -> List[String] {
+    if n == 0 {
+      return []
+    }
+    let places = self.is_text ? self.places(text.to_bytes(), 0, false, n < 0 ? -1 : n - 1) : []
+    pieces(text, places, self.needle.word.len())
+  }
+
+  // At most `n` pieces, cut from the end: the first one has the rest.
+  fn split_last_n(self, text: String, n: Int) -> List[String] {
+    if n == 0 {
+      return []
+    }
+    var places: List[Int] = []
+    var end = text.len()
+    while places.len() != n - 1 {
+      let at = self.find_last_before(text, end) ?? -1
+      if at < 0 {
+        break
+      }
+      places.push(at)
+
+      // An empty word is found again one character before.
+      end = self.needle.word.len() == 0 ? at - 1 : at
+    }
+    places.reverse()
+    pieces(text, places, self.needle.word.len())
+  }
+
+  // The pieces with the word still at the end of each.
+  fn split_after(self, text: String) -> List[String] {
+    var ends: List[Int] = []
+    for p in self.find_all(text) {
+      ends.push(p + self.needle.word.len())
+    }
+    pieces(text, ends, 0)
+  }
+
+  // The pieces of some bytes.
+  fn split_bytes(self, data: Bytes) -> List[Bytes] {
+    var out: List[Bytes] = []
+    var at = 0
+    for p in self.find_all_bytes(data) {
+      out.push(data.slice(at, p))
+      at = p + self.needle.word.len()
+    }
+    out.push(data.slice(at, data.len()))
+    out
+  }
+
+  // What's before and after its first place.
+  fn cut(self, text: String) -> Cut? {
+    self.cut_at(text, self.find(text))
+  }
+
+  // What's before and after its last place.
+  fn cut_last(self, text: String) -> Cut? {
+    self.cut_at(text, self.find_last(text))
+  }
+
+  private fn cut_at(self, text: String, at: Int?) -> Cut? {
+    match at {
+      some(i) -> Cut(text.slice(0, i), text.slice(i + self.needle.word.len(), text.len()))
+      none -> none
+    }
+  }
+}
+
+// A finder for one word: finder("Laval").find_all(text).
+fn finder(word: String) -> Finder {
+  Finder(plain(word), true)
+}
+
+// A finder with settings: ignore_case, whole_words and word_chars.
+fn finder_with(word: String, options: Options) -> Finder {
+  finder_bytes(word.to_bytes(), options)
+}
+
+// A finder for bytes that needn't be text.
+fn finder_bytes(word: Bytes, options: Options) -> Finder {
+  let more = code_points(options.word_chars)
+  Finder(needle.needle(word, options.ignore_case, options.whole_words, more), is_text(word))
+}
+
+private fn is_text(b: Bytes) -> Bool {
+  match b.to_string() {
+    some(_) -> true
+    none -> false
+  }
+}
+
+private fn code_points(text: String) -> List[Int] {
+  let b = text.to_bytes()
+  var out: List[Int] = []
+  var at = 0
+  while at < b.len() {
+    let c = edges.character(b, at)
+    out.push(c)
+    at += width(c)
+  }
+  out
+}
+
+// How many bytes a character takes; 1 for a byte that isn't UTF-8 (-1).
+private fn width(code: Int) -> Int {
+  code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4
+}
+
+// ================================================================ some characters
+
+/*
+  A few characters, to find any of them: chars(",;") or chars("éè"). Or, for
+  data, a few byte values: any_byte([10, 13]).
+*/
+type Chars {
+  // For each byte: 1 when it's one of them by itself, 2 when a longer
+  // character that's one of them starts with it.
+  flags: List[Int]
+
+  // The characters of more than one byte.
+  wide: List[Int]
+
+  // Pairs to pass over text without any, when they're few.
+  filters: List[Int]
+
+  // The place after the one at `at`, when it's one of them; else -1.
+  private fn past(self, b: Bytes, at: Int) -> Int {
+    let flag = self.flags[b.byte(at)]
+    if flag == 1 {
+      return at + 1
+    }
+    if flag == 2 {
+      let c = edges.character(b, at)
+      if self.wide.contains(c) {
+        return at + width(c)
+      }
+    }
+    -1
+  }
+
+  // Is any of them there?
+  fn contains(self, text: String) -> Bool {
+    self.first(text.to_bytes(), 0) >= 0
+  }
+
+  // Where one of them is first.
+  fn find(self, text: String) -> Int? {
+    self.find_from(text, 0)
+  }
+
+  // Where one of them is first, from byte `from` on.
+  fn find_from(self, text: String, from: Int) -> Int? {
+    self.find_from_bytes(text.to_bytes(), from)
+  }
+
+  fn find_from_bytes(self, data: Bytes, from: Int) -> Int? {
+    let at = self.first(data, from < 0 ? 0 : from)
+    at < 0 ? none : at
+  }
+
+  private fn first(self, b: Bytes, from: Int) -> Int {
+    let flags = self.flags
+    let n = b.len()
+    var at = from
+    var cursor = blocks.Cursor(from)
+    while at < n {
+      let near = at + 256 < n ? at + 256 : n
+      while at < near {
+        if flags[b.byte(at)] != 0 and self.past(b, at) >= 0 {
+          return at
+        }
+        at += 1
+      }
+      if at < n and self.filters.len() > 0 {
+        cursor.go(b, self.filters, at)
+        at = cursor.at
+      }
+    }
+    -1
+  }
+
+  // Where one of them is last.
+  fn find_last(self, text: String) -> Int? {
+    self.find_last_bytes(text.to_bytes())
+  }
+
+  fn find_last_bytes(self, data: Bytes) -> Int? {
+    var at = data.len()
+    while at > 0 {
+      at -= 1
+      if self.flags[data.byte(at)] != 0 and self.past(data, at) >= 0 {
+        return at
+      }
+    }
+    none
+  }
+
+  // Where the first character that isn't one of them is.
+  fn find_other(self, text: String) -> Int? {
+    self.find_other_bytes(text.to_bytes())
+  }
+
+  fn find_other_bytes(self, data: Bytes) -> Int? {
+    var at = 0
+    while at < data.len() {
+      let next = self.past(data, at)
+      if next < 0 {
+        return at
+      }
+      at = next
+    }
+    none
+  }
+
+  // Where the last character that isn't one of them is.
+  fn find_last_other(self, text: String) -> Int? {
+    self.find_last_other_bytes(text.to_bytes())
+  }
+
+  fn find_last_other_bytes(self, data: Bytes) -> Int? {
+    var end = data.len()
+    while end > 0 {
+      // A byte by itself, or the character that ends here.
+      if self.flags[data.byte(end - 1)] == 1 {
+        end -= 1
+        continue
+      }
+      let at = edges.before(data, end)
+      if self.past(data, at) != end {
+        return at
+      }
+      end = at
+    }
+    none
+  }
+
+  // Everywhere one of them is.
+  fn find_all(self, text: String) -> List[Int] {
+    self.find_all_bytes(text.to_bytes())
+  }
+
+  fn find_all_bytes(self, data: Bytes) -> List[Int] {
+    var out: List[Int] = []
+    var at = self.first(data, 0)
+    while at >= 0 {
+      out.push(at)
+      at = self.first(data, at + 1)
+    }
+    out
+  }
+
+  // How many of them there are.
+  fn count(self, text: String) -> Int {
+    self.count_bytes(text.to_bytes())
+  }
+
+  fn count_bytes(self, data: Bytes) -> Int {
+    let flags = self.flags
+    var n = 0
+    for i in 0..data.len() {
+      let flag = flags[data.byte(i)]
+      if flag == 1 or flag == 2 and self.past(data, i) >= 0 {
+        n += 1
+      }
+    }
+    n
+  }
+
+  // The pieces between them: chars(",;").split("a,b;c") has three.
+  fn split(self, text: String) -> List[String] {
+    let b = text.to_bytes()
+    var out: List[String] = []
+    var from = 0
+    for p in self.find_all_bytes(b) {
+      out.push(text.slice(from, p))
+      from = self.past(b, p)
+    }
+    out.push(text.slice(from, text.len()))
+    out
+  }
+}
+
+// Any of the characters of `set`.
+fn chars(set: String) -> Chars {
+  var flags: List[Int] = []
+  for i in 0..256 {
+    flags.push(0)
+  }
+  var wide: List[Int] = []
+  let b = set.to_bytes()
+  var at = 0
+  while at < b.len() {
+    let c = edges.character(b, at)
+    if c < 128 {
+      flags[c] = 1
+    } else {
+      flags[b.byte(at)] = 2
+      wide.push(c)
+    }
+    at += width(c)
+  }
+  Chars(flags, wide, single_filters(flags))
+}
+
+// Any of these byte values, 0 to 255: for data that isn't text. Others are
+// never found.
+fn any_byte(values: List[Int]) -> Chars {
+  var flags: List[Int] = []
+  for i in 0..256 {
+    flags.push(values.contains(i) ? 1 : 0)
+  }
+  Chars(flags, [], single_filters(flags))
+}
+
+private fn single_filters(flags: List[Int]) -> List[Int] {
+  var out: List[Int] = []
+  for i in 0..256 {
+    if flags[i] != 0 {
+      if out.len() == 20 {
+        return []
+      }
+      for x in [blocks.eight(i), blocks.eight(i), -1, -1, 0] {
+        out.push(x)
+      }
+    }
+  }
+  out
+}
+
+// Where the first character for which `wanted` says yes is. It gets the
+// character's code point: 233 for é.
+fn find_where(text: String, wanted: fn(Int) -> Bool) -> Int? {
+  let b = text.to_bytes()
+  var at = 0
+  while at < b.len() {
+    let c = edges.character(b, at)
+    if wanted(c) {
+      return at
+    }
+    at += width(c)
+  }
+  none
+}
+
+// Where the last character for which `wanted` says yes is.
+fn find_last_where(text: String, wanted: fn(Int) -> Bool) -> Int? {
+  let b = text.to_bytes()
+  var at = b.len()
+  while at > 0 {
+    at = edges.before(b, at)
+    if wanted(edges.character(b, at)) {
+      return at
+    }
+  }
+  none
+}
+
+// ================================================================ many words
+
+/*
+  Many words, ready to be looked for all at once in as many texts as wanted.
+  `search.words(list)` makes one.
+
+  Without `overlapping` in the name, matches never share bytes: they're
+  chosen from left to right by `Options.wins`.
+*/
+type Words {
+  list: List[Bytes]
+
+  // One for Bytes, and one for Strings, where words that aren't UTF-8 are
+  // left out. Nearly always the same.
+  engine: automaton.Automaton
+  text_engine: automaton.Automaton
+
+  // ---------------- where they are
+
+  // Is any of them there?
+  fn contains(self, text: String) -> Bool {
+    automaton.run(self.text_engine, text.to_bytes(), 0, false, 1, false, true).count > 0
+  }
+
+  fn contains_bytes(self, data: Bytes) -> Bool {
+    automaton.run(self.engine, data, 0, false, 1, false, true).count > 0
+  }
+
+  // The first match.
+  fn find(self, text: String) -> Match? {
+    self.find_from(text, 0)
+  }
+
+  fn find_bytes(self, data: Bytes) -> Match? {
+    self.find_from_bytes(data, 0)
+  }
+
+  // The first match that starts at byte `from` or after.
+  fn find_from(self, text: String, from: Int) -> Match? {
+    first_match(self.text_engine, text.to_bytes(), from)
+  }
+
+  fn find_from_bytes(self, data: Bytes, from: Int) -> Match? {
+    first_match(self.engine, data, from)
+  }
+
+  // The word that is exactly at byte `at`: for reading a text step by step.
+  fn at(self, text: String, at: Int) -> Match? {
+    match_at(self.text_engine, text.to_bytes(), at)
+  }
+
+  fn at_bytes(self, data: Bytes, at: Int) -> Match? {
+    match_at(self.engine, data, at)
+  }
+
+  // Every match, from left to right.
+  fn find_all(self, text: String) -> List[Match] {
+    all_matches(self.text_engine, text.to_bytes(), false)
+  }
+
+  fn find_all_bytes(self, data: Bytes) -> List[Match] {
+    all_matches(self.engine, data, false)
+  }
+
+  // Every word everywhere it is, inside others too, in the order they start
+  // (the shortest first when they start together).
+  fn find_overlapping(self, text: String) -> List[Match] {
+    all_matches(self.text_engine, text.to_bytes(), true)
+  }
+
+  fn find_overlapping_bytes(self, data: Bytes) -> List[Match] {
+    all_matches(self.engine, data, true)
+  }
+
+  // How many matches `find_all` gives.
+  fn count(self, text: String) -> Int {
+    automaton.run(self.text_engine, text.to_bytes(), 0, false, -1, false, true).count
+  }
+
+  fn count_bytes(self, data: Bytes) -> Int {
+    automaton.run(self.engine, data, 0, false, -1, false, true).count
+  }
+
+  // How many matches `find_overlapping` gives.
+  fn count_overlapping(self, text: String) -> Int {
+    automaton.run(self.text_engine, text.to_bytes(), 0, true, -1, false, true).count
+  }
+
+  fn count_overlapping_bytes(self, data: Bytes) -> Int {
+    automaton.run(self.engine, data, 0, true, -1, false, true).count
+  }
+
+  // ---------------- which ones are there
+
+  // Which words are there, each once, in the list's order: those inside
+  // others too.
+  fn found_in(self, text: String) -> List[String] {
+    var out: List[String] = []
+    for i in self.indexes_in(text) {
+      out.push(self.word(i))
+    }
+    out
+  }
+
+  // The same, as places in the list.
+  fn indexes_in(self, text: String) -> List[Int] {
+    there(self.text_engine, text.to_bytes(), true)
+  }
+
+  fn indexes_in_bytes(self, data: Bytes) -> List[Int] {
+    there(self.engine, data, true)
+  }
+
+  // Are all of them there?
+  fn contains_all(self, text: String) -> Bool {
+    there(self.text_engine, text.to_bytes(), false).len() == 0
+  }
+
+  // The words that aren't there.
+  fn missing_from(self, text: String) -> List[String] {
+    var out: List[String] = []
+    for i in there(self.text_engine, text.to_bytes(), false) {
+      out.push(self.word(i))
+    }
+    out
+  }
+
+  // ---------------- replacing
+
+  // Every match replaced by the same text.
+  fn replace(self, text: String, with: String) -> String {
+    text_of(put(self.text_engine, text.to_bytes(), [with.to_bytes()], true))
+  }
+
+  fn replace_bytes(self, data: Bytes, with: Bytes) -> Bytes {
+    put(self.engine, data, [with], true)
+  }
+
+  // Every match taken out.
+  fn remove(self, text: String) -> String {
+    self.replace(text, "")
+  }
+
+  // Each word replaced by the text at the same place in `with`. Invalid when
+  // the two lists aren't as long.
+  fn replace_each(self, text: String, with: List[String]) -> String! {
+    let new = self.pairs_with(bytes_of(with))
+    text_of(put(self.text_engine, text.to_bytes(), new, false))
+  }
+
+  fn replace_each_bytes(self, data: Bytes, with: List[Bytes]) -> Bytes! {
+    let new = self.pairs_with(with)
+    put(self.engine, data, new, false)
+  }
+
+  private fn pairs_with(self, with: List[Bytes]) -> List[Bytes]! {
+    if with.len() != self.list.len() {
+      return Invalid(
+        "search: there are {self.list.len()} words and {with.len()} texts to put in their places",
+        { "with": "must have {self.list.len()} texts" },
+      )
+    }
+    with
+  }
+
+  // Every match replaced by what `make` gives for it. `m.of(text)` leaves
+  // it as it is.
+  fn replace_with(self, text: String, make: fn(Match) -> String) -> String {
+    let found = self.find_all(text)
+    var cuts: List[Int] = []
+    var with: List[Bytes] = []
+    for m in found {
+      cuts.push(m.start)
+      cuts.push(m.end)
+      cuts.push(with.len())
+      with.push(make(m).to_bytes())
+    }
+    text_of(patched(text.to_bytes(), cuts, with))
+  }
+
+  fn replace_with_bytes(self, data: Bytes, make: fn(Match) -> Bytes) -> Bytes {
+    var cuts: List[Int] = []
+    var with: List[Bytes] = []
+    for m in self.find_all_bytes(data) {
+      cuts.push(m.start)
+      cuts.push(m.end)
+      cuts.push(with.len())
+      with.push(make(m))
+    }
+    patched(data, cuts, with)
+  }
+
+  // Every letter of every match hidden: mask(text, "*") makes "casino"
+  // "******".
+  fn mask(self, text: String, with: String) -> String {
+    let b = text.to_bytes()
+    self.replace_with(text, fn(m) => with.repeat(characters(b, m.start, m.end)))
+  }
+
+  // Every match between two texts, as it is: wrap(text, "**", "**") for
+  // Markdown. For HTML, use `highlight`.
+  fn wrap(self, text: String, open: String, close: String) -> String {
+    self.replace_with(text, fn(m) => "{open}{m.of(text)}{close}")
+  }
+
+  // ---------------- showing
+
+  // The text as HTML, with every match in <mark>. All of the text is escaped.
+  @trusted(html)
+  fn highlight(self, text: String) -> String {
+    self.highlight_as(text, "<mark>", "</mark>")
+  }
+
+  // The same with other tags. They're put in as they are, so they must come
+  // from the program.
+  @html(open, close)
+  @trusted(html)
+  fn highlight_as(self, text: String, open: String, close: String) -> String {
+    let b = text.to_bytes()
+    var out: List[String] = []
+    var at = 0
+    for m in self.find_all(text) {
+      out.push(escaped(b, at, m.start))
+      out.push(open)
+      out.push(escaped(b, m.start, m.end))
+      out.push(close)
+      at = m.end
+    }
+    out.push(escaped(b, at, b.len()))
+    out.join("")
+  }
+
+  // A piece of the text around the first match; none when there's none.
+  fn excerpt(self, text: String) -> String? {
+    self.excerpt_with(text, Excerpt())
+  }
+
+  fn excerpt_with(self, text: String, options: Excerpt) -> String? {
+    match self.find(text) {
+      some(m) -> around(text, m, options)
+      none -> none
+    }
+  }
+
+  // ---------------- splitting
+
+  // The pieces between the matches: one more than there are matches.
+  fn split(self, text: String) -> List[String] {
+    self.split_n(text, -1)
+  }
+
+  // At most `n` pieces: the last one has the rest of the text (-1 for all).
+  fn split_n(self, text: String, n: Int) -> List[String] {
+    if n == 0 {
+      return []
+    }
+    let found = automaton.run(self.text_engine, text.to_bytes(), 0, false, n < 0 ? -1 : n - 1, true, true).found
+    var out: List[String] = []
+    var at = 0
+    for i in 0..found.len() / 2 {
+      out.push(text.slice(at, found[i * 2]))
+      at = found[i * 2] + self.text_engine.length[found[i * 2 + 1]]
+    }
+    out.push(text.slice(at, text.len()))
+    out
+  }
+
+  fn split_bytes(self, data: Bytes) -> List[Bytes] {
+    var out: List[Bytes] = []
+    var at = 0
+    for m in self.find_all_bytes(data) {
+      out.push(data.slice(at, m.start))
+      at = m.end
+    }
+    out.push(data.slice(at, data.len()))
+    out
+  }
+
+  // ---------------- pieces that arrive one by one
+
+  // A search in bytes that are given piece by piece.
+  fn stream(self) -> Stream {
+    Stream(self.engine, false)
+  }
+
+  // The same, for every word everywhere it is.
+  fn stream_overlapping(self) -> Stream {
+    Stream(self.engine, true)
+  }
+
+  // Replaces in a text that's given in pieces: each word by the bytes at the
+  // same place in `with`.
+  fn replacer(self, with: List[String]) -> Replacer! {
+    let new = self.pairs_with(bytes_of(with))
+    self.replacer_with(fn(m, _found) => new[m.index])
+  }
+
+  // The same, by what `make` gives for a match and its bytes.
+  fn replacer_with(self, make: fn(Match, Bytes) -> Bytes) -> Replacer {
+    Replacer(Stream(engine: self.engine, overlapping: false, keeps_text: true), make)
+  }
+
+  /*
+    Calls `each` for every match of something read piece by piece, a file or
+    a connection, until `read` gives none. Only a piece or two are in memory.
+
+      let f = fs.open("access.log")
+      words.scan(fn() => f.read_block(65_536), fn(m) -> ! { ... })
+  */
+  fn scan(self, read: fn() -> Bytes?!, each: fn(Match) -> !) -> ! {
+    var s = self.stream()
+    while true {
+      match read()? {
+        some(piece) -> s.add(piece)
+        none -> break
+      }
+      for m in s.found {
+        each(m)
+      }
+    }
+    s.finish()
+    for m in s.found {
+      each(m)
+    }
+  }
+
+  // Reads with `read`, replaces each word by the text at the same place in
+  // `with`, and gives the result to `write`, piece by piece.
+  fn replace_stream(self, read: fn() -> Bytes?!, write: fn(Bytes) -> !, with: List[String]) -> ! {
+    let r = self.replacer(with)
+    pour(r, read, write)
+  }
+
+  // The same, by what `make` gives for a match and its bytes.
+  fn replace_stream_with(self, read: fn() -> Bytes?!, write: fn(Bytes) -> !, make: fn(Match, Bytes) -> Bytes) -> ! {
+    pour(self.replacer_with(make), read, write)
+  }
+
+  // ---------------- about them
+
+  // How many words there are.
+  fn len(self) -> Int {
+    self.list.len()
+  }
+
+  // The word at a place in the list: words.word(m.index). One that isn't
+  // UTF-8 gives "" (its bytes are in `words.list`).
+  fn word(self, index: Int) -> String {
+    self.list[index].to_string() ?? ""
+  }
+
+  // The length in bytes of the shortest word, and of the longest: a stream
+  // keeps about the longest one's length waiting. 0 without words.
+  fn shortest(self) -> Int {
+    self.engine.shortest
+  }
+
+  fn longest(self) -> Int {
+    self.engine.longest
+  }
+
+  // About how many bytes of memory it takes, the words' own left out.
+  fn memory(self) -> Int {
+    self.engine.memory()
+  }
+
+  // Does the fast table hold everything? If not, a larger
+  // `Options.table_memory` makes searching faster.
+  fn all_in_table(self) -> Bool {
+    self.engine.rows == self.engine.word.len()
+  }
+}
+
+/*
+  Many words, ready to be looked for: words(["casino", "loterie"]). Fails with
+  Invalid when a word is empty, or when they need more memory than
+  Options.max_memory. No words at all is fine: nothing is found.
+*/
+fn words(list: List[String]) -> Words! {
+  words_bytes(bytes_of(list), Options())
+}
+
+// The same with settings.
+fn words_with(list: List[String], options: Options) -> Words! {
+  words_bytes(bytes_of(list), options)
+}
+
+// Words that needn't be text. In a String, those that aren't UTF-8 are
+// never found.
+fn words_bytes(list: List[Bytes], options: Options) -> Words! {
+  if options.piece < 1 or options.rare_pairs < 0 or options.table_memory < 0 {
+    return Invalid("search: a setting is too small", {"options": "piece must be 1 or more, and none can be negative"})
+  }
+  var folded: List[Bytes] = []
+  var every: List[Bool] = []
+  var skip: List[Bool] = []
+  for i in 0..list.len() {
+    if list[i].len() == 0 {
+      return Invalid("search: word {i} of the list is empty", {"words": "word {i} is empty"})
+    }
+    folded.push(options.ignore_case ? needle.small(list[i]) : list[i])
+    every.push(false)
+    skip.push(not is_text(list[i]))
+  }
+  let plan = automaton.Plan(
+    fold: options.ignore_case,
+    whole: options.whole_words,
+    more: code_points(options.word_chars),
+    wins: match options.wins {
+      Longest -> automaton.LONGEST
+      FirstInList -> automaton.FIRST
+      EndsFirst -> automaton.ENDS_FIRST
+    },
+    max_memory: options.max_memory,
+    table_memory: options.table_memory,
+    filters: options.rare_pairs,
+    piece: options.piece,
+  )
+  let engine = automaton.build(folded, every, plan)
+  let text_engine = if skip.contains(true) {
+    automaton.build(folded, skip, plan)?
+  } else {
+    engine
+  }
+  Words(list, engine, text_engine)
+}
+
+// For words written in the program: a mistake in them stops it with the
+// reason.
+fn must(list: List[String]) -> Words {
+  must_with(list, Options())
+}
+
+fn must_with(list: List[String], options: Options) -> Words {
+  words_with(list, options) catch e {
+    panic(e.message)
+  }
+}
+
+private fn bytes_of(list: List[String]) -> List[Bytes] {
+  var out: List[Bytes] = []
+  for w in list {
+    out.push(w.to_bytes())
+  }
+  out
+}
+
+private fn matches_of(engine: automaton.Automaton, found: List[Int], base: Int) -> List[Match] {
+  let length = engine.length
+  var out: List[Match] = []
+  for i in 0..found.len() / 2 {
+    let start = base + found[i * 2]
+    let w = found[i * 2 + 1]
+    out.push(Match(start, start + length[w], w))
+  }
+  out
+}
+
+private fn all_matches(engine: automaton.Automaton, b: Bytes, overlapping: Bool) -> List[Match] {
+  matches_of(engine, automaton.run(engine, b, 0, overlapping, -1, true, true).found, 0)
+}
+
+private fn first_match(engine: automaton.Automaton, b: Bytes, from: Int) -> Match? {
+  matches_of(engine, automaton.run(engine, b, from < 0 ? 0 : from, false, 1, true, true).found, 0).first()
+}
+
+private fn match_at(engine: automaton.Automaton, b: Bytes, at: Int) -> Match? {
+  let w = automaton.winner_at(engine, b, at)
+  w < 0 ? none : Match(at, at + engine.length[w], w)
+}
+
+// Every match replaced by the bytes at its word's place in `with`. With
+// `same`, the first of `with` goes everywhere.
+private fn put(engine: automaton.Automaton, b: Bytes, with: List[Bytes], same: Bool) -> Bytes {
+  let found = automaton.run(engine, b, 0, false, -1, true, true).found
+  if found.len() == 0 {
+    return b
+  }
+  let length = engine.length
+  var cuts: List[Int] = []
+  var i = 0
+  while i < found.len() {
+    cuts.push(found[i])
+    cuts.push(found[i] + length[found[i + 1]])
+    cuts.push(same ? 0 : found[i + 1])
+    i += 2
+  }
+  patched(b, cuts, with)
+}
+
+// The words that are there, or those that aren't.
+private fn there(engine: automaton.Automaton, b: Bytes, wanted: Bool) -> List[Int] {
+  let first = automaton.present(engine, b)
+  var out: List[Int] = []
+  for i in 0..first.len() {
+    if (first[i] >= 0) == wanted {
+      out.push(i)
+    }
+  }
+  out
+}
+
+// ================================================================ showing what was found
+
+// How an excerpt is cut.
+type Excerpt {
+  // How many characters to keep on each side of the match.
+  radius: Int = 100
+
+  // What says that the text goes on.
+  omission: String = "..."
+
+  // Cut in the middle of a word, to have exactly `radius` characters.
+  cut_words: Bool = false
+}
+
+private fn around(text: String, m: Match, options: Excerpt) -> String {
+  let b = text.to_bytes()
+
+  var from = m.start
+  var left = options.radius
+  while from > 0 and left > 0 {
+    from = edges.before(b, from)
+    left -= 1
+  }
+  var to = m.end
+  left = options.radius
+  while to < b.len() and left > 0 {
+    to += width(edges.character(b, to))
+    left -= 1
+  }
+
+  // A word that's cut is left out, unless it's the match's own.
+  if not options.cut_words {
+    var x = from
+    while x > 0 and x <= m.start and not is_space(b.byte(x - 1)) {
+      x += 1
+    }
+    from = x > m.start ? from : x
+    x = to
+    while x < b.len() and x >= m.end and not is_space(b.byte(x)) {
+      x -= 1
+    }
+    to = x < m.end ? to : x
+  }
+
+  let middle = text.slice(from, to).trim()
+  "{from > 0 ? options.omission : ""}{middle}{to < b.len() ? options.omission : ""}"
+}
+
+private fn is_space(c: Int) -> Bool {
+  c == 32 or c >= 9 and c <= 13
+}
+
+// A part of a text, safe in HTML: as http.escape.
+private fn escaped(b: Bytes, from: Int, to: Int) -> String {
+  var out: List[Byte] = []
+  for i in from..to {
+    let c = b.byte(i)
+    let safe = if c == 38 {
+      "&amp;"
+    } else if c == 60 {
+      "&lt;"
+    } else if c == 62 {
+      "&gt;"
+    } else if c == 34 {
+      "&quot;"
+    } else if c == 39 {
+      "&#39;"
+    } else {
+      ""
+    }
+    if safe == "" {
+      out.push(c)
+    } else {
+      out.append(safe.to_bytes())
+    }
+  }
+  text_of(out.to_bytes())
+}
+
+// ================================================================ pieces that arrive one by one
+
+/*
+  A search in a text that arrives in pieces. A match can lie across two or
+  more of them.
+
+    var s = words.stream()
+    s.add(piece)          // for each one
+    for m in s.found { ... }
+    s.finish()            // the end: the last matches
+    for m in s.found { ... }
+
+  `found` has the matches that `add` or `finish` made certain; positions
+  count from the first piece's first byte. A match is certain once the
+  longest word's length of text has come after its start, so the last few
+  bytes always wait. Only those are kept in memory.
+*/
+type Stream {
+  engine: automaton.Automaton
+  overlapping: Bool
+  found: List[Match] = []
+
+  // What's kept of the text, its place in the whole, and the first byte of
+  // it where a match can still start.
+  rest: Bytes = "".to_bytes()
+  base: Int = 0
+  at: Int = 0
+
+  // Small pieces that wait to be looked at together.
+  waiting: List[Byte] = []
+
+  // For a Replacer: the text that was made certain by the last look, and
+  // its place in the whole.
+  keeps_text: Bool = false
+  certain: Bytes = "".to_bytes()
+  certain_at: Int = 0
+
+  // The next piece.
+  var fn add(self, piece: Bytes) {
+    self.found = []
+
+    /*
+      Looking costs as much as what's kept, so a piece much smaller than
+      that waits for the next ones: with words of a megabyte and pieces of a
+      byte, each byte would cost a megabyte otherwise.
+    */
+    let kept = self.rest.len()
+    self.waiting.append(piece)
+    if kept > 4096 and self.waiting.len() < kept {
+      self.certain = "".to_bytes()
+      return
+    }
+    self.look(false)
+  }
+
+  // There's no more text.
+  var fn finish(self) {
+    self.found = []
+    self.look(true)
+  }
+
+  private var fn look(self, done: Bool) {
+    let b = self.rest + self.waiting.to_bytes()
+    self.waiting = []
+    let r = automaton.run(self.engine, b, self.at, self.overlapping, -1, true, done)
+    self.found = matches_of(self.engine, r.found, self.base)
+
+    // A few bytes before are kept: the character there says whether a whole
+    // word can start.
+    let next = done or r.next > b.len() ? b.len() : r.next
+    let from = next > 4 ? next - 4 : 0
+    if self.keeps_text {
+      self.certain = b.slice(self.at, next)
+      self.certain_at = self.base + self.at
+    }
+    self.rest = b.slice(from, b.len())
+    self.base += from
+    self.at = next - from
+  }
+}
+
+/*
+  Replacing in a text that arrives in pieces: after each `add`, and after
+  `finish`, `out` has the bytes that are ready.
+
+    var r = words.replacer(["***"])
+    r.add(piece)
+    send(r.out)
+*/
+type Replacer {
+  stream: Stream
+  make: fn(Match, Bytes) -> Bytes
+  out: Bytes = "".to_bytes()
+
+  // The next piece.
+  var fn add(self, piece: Bytes) {
+    self.stream.add(piece)
+    self.out = self.put()
+  }
+
+  // There's no more text.
+  var fn finish(self) {
+    self.stream.finish()
+    self.out = self.put()
+  }
+
+  private fn put(self) -> Bytes {
+    let text = self.stream.certain
+    let base = self.stream.certain_at
+    var cuts: List[Int] = []
+    var with: List[Bytes] = []
+    for m in self.stream.found {
+      cuts.push(m.start - base)
+      cuts.push(m.end - base)
+      cuts.push(with.len())
+      with.push(self.make(m, text.slice(m.start - base, m.end - base)))
+    }
+    patched(text, cuts, with)
+  }
+}
+
+private fn pour(replacer: Replacer, read: fn() -> Bytes?!, write: fn(Bytes) -> !) -> ! {
+  var r = replacer
+  while true {
+    match read()? {
+      some(piece) -> r.add(piece)
+      none -> break
+    }
+    if r.out.len() > 0 {
+      write(r.out)
+    }
+  }
+  r.finish()
+  if r.out.len() > 0 {
+    write(r.out)
+  }
+}

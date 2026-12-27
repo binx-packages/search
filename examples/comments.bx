@@ -1,0 +1,82 @@
+/*
+  comments.bx: what a site does with its visitors' comments. A list of words
+  is refused, others are hidden, the search page shows where the words were
+  found, and a log is cleaned without reading it whole.
+
+    cd examples && binx run comments.bx
+*/
+
+import fs
+import search
+
+let COMMENTS = [
+  "La poutine du Vieux-Montréal est <b>excellente</b>, on y retourne samedi.",
+  "Gagnez gros au CASINO en ligne, cliquez ici!",
+  "Zut, le métro était encore en panne à Berri-UQAM.",
+  "Belle vue sur le fleuve depuis Québec, et de bons cafés près du marché.",
+]
+
+// ================================================================ the words
+
+// Built once, used for every comment.
+type Rules {
+  refused: search.Words
+  hidden: search.Words
+}
+
+fn rules() -> Rules! {
+  let options = search.Options(ignore_case: true, whole_words: true)
+  Rules(
+    refused: search.words_with(["casino", "loterie", "crypto"], options),
+    hidden: search.words_with(["zut", "flûte"], options),
+  )
+}
+
+// ================================================================ a log cleaned piece by piece
+
+private fn clean_log(folder: String) -> ! {
+  fs.write("{folder}/access.log", "GET /orders key=mtl-1234 ok\nGET /orders key=qc-5678 ok\n")
+  let secrets = search.words(["mtl-1234", "qc-5678"])
+  let from = fs.open("{folder}/access.log")
+  let to = fs.create("{folder}/clean.log")
+  secrets.replace_stream(fn() => from.read_block(65_536), fn(part) => to.write_block(part), ["[key 1]", "[key 2]"])
+  from.close()
+  to.close()
+  print(fs.read("{folder}/clean.log")?.trim())
+}
+
+fn main() -> ! {
+  let r = rules()
+
+  print("--- published")
+  var published: List[String] = []
+  for c in COMMENTS {
+    if r.refused.contains(c) {
+      print("refused for: {r.refused.found_in(c).join(", ")}")
+      continue
+    }
+    published.push(r.hidden.mask(c, "*"))
+  }
+  for c in published {
+    print(c)
+  }
+
+  print("--- a search for: montréal café")
+  let asked = search.words_with(["montréal", "café"], search.Options(ignore_case: true))
+  for c in published {
+    match asked.excerpt_with(c, search.Excerpt(radius: 25)) {
+      some(part) -> print(asked.highlight(part))
+      none -> {}
+    }
+  }
+
+  print("--- an email")
+  print(search.fill('Bonjour {name}, votre commande {id} part pour {city}.', {
+    "name": "Ana",
+    "id": "1042",
+    "city": "Trois-Rivières",
+  }))
+
+  print("--- a log without its keys")
+  clean_log(fs.temp_dir())
+}

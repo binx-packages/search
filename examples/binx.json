@@ -1,0 +1,6 @@
+{
+  "name": "search_examples",
+  "dependencies": {
+    "search": ".."
+  }
+}
