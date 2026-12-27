@@ -1,0 +1,290 @@
+/*
+  random_test.bx: the searches against the plainest code that can do the same
+  thing: every word tried at every place. Thousands of small random texts
+  over few letters, so that words overlap, repeat and nest all the time, with
+  every setting that changes how the work is done.
+*/
+
+import edges
+import search
+
+// ================================================================ random texts
+
+// The same numbers on every run.
+type Dice {
+  state: Int
+  n: Int = 0
+
+  // A number from 0 up to `below` (left out), in `n`.
+  var fn roll(self, below: Int) {
+    self.state = (self.state *% 6364136223846793005 +% 1442695040888963407)
+    self.n = (self.state >> 33 & 0x3FFFFFFF) % below
+  }
+}
+
+type Case {
+  words: List[String]
+  text: String
+  options: search.Options
+}
+
+private fn letters_of(kind: Int) -> List[String] {
+  match kind {
+    0 -> ["a", "b"]
+    1 -> ["a", "b", "c", "A", "B", "C"]
+    2 -> ["a", "é", "É", " ", "-", "b"]
+    3 -> ["a", "a", "a", "a", "a", "a", "a", "b"]
+    _ -> ["Q", "x", "e", "t", "a", " ", "s", "i", "n", "r", "o", "l", "1", "_", "…", "😀"]
+  }
+}
+
+private fn piece_of(dice: Dice, letters: List[String], longest: Int) -> String {
+  var d = dice
+  d.roll(longest)
+  var out: List[String] = []
+  for i in 0..d.n + 1 {
+    d.roll(letters.len())
+    out.push(letters[d.n])
+  }
+  out.join("")
+}
+
+private fn random_case(seed: Int) -> Case {
+  var d = Dice(seed *% 7919 +% 17)
+  d.roll(5)
+  let letters = letters_of(d.n)
+  d.roll(6)
+  let count = d.n + 1
+  d.roll(6)
+  let longest = d.n + 1
+  var words: List[String] = []
+  for i in 0..count {
+    d.roll(1_000_000)
+    words.push(piece_of(Dice(d.n), letters, longest))
+  }
+
+  // Most texts are short; some are long enough for four pieces at once.
+  d.roll(12)
+  let size = d.n == 0 ? 5000 : d.n < 4 ? 700 : 30
+  d.roll(1_000_000)
+  let text = piece_of(Dice(d.n), letters, size)
+
+  d.roll(3)
+  let wins = [search.Longest, search.FirstInList, search.EndsFirst][d.n]
+  d.roll(8)
+  let bits = d.n
+  d.roll(4)
+  let piece = [1, 7, 2048, 65_536][d.n]
+  d.roll(4)
+  let table = [0, 300, 1000, 1_000_000][d.n]
+  Case(
+    words,
+    text,
+    search.Options(
+      ignore_case: bits & 1 == 1,
+      whole_words: bits & 2 == 2,
+      word_chars: bits & 6 == 6 ? "-…" : "",
+      wins: wins,
+      table_memory: table,
+      rare_pairs: bits & 4 == 4 ? 0 : 8,
+      piece: piece,
+    ),
+  )
+}
+
+// ================================================================ the plainest search
+
+// Every word everywhere: start, end and place in the list.
+private fn everywhere(c: Case) -> List[search.Match] {
+  let b = c.text.to_bytes()
+  let more = c.options.word_chars == "" ? [] : [45, 0x2026]
+  var out: List[search.Match] = []
+  for at in 0..b.len() {
+    var here: List[search.Match] = []
+    for i in 0..c.words.len() {
+      let w = c.words[i].to_bytes()
+      if at + w.len() > b.len() {
+        continue
+      }
+      let part = b.slice(at, at + w.len())
+      let same = if c.options.ignore_case {
+        (part.to_string() ?? "").lower() == c.words[i].lower()
+      } else {
+        part == w
+      }
+      if not same {
+        continue
+      }
+      if c.options.whole_words and not (edges.opens(b, at, more) and edges.closes(b, at + w.len(), more)) {
+        continue
+      }
+      here.push(search.Match(at, at + w.len(), i))
+    }
+    here.sort_with(fn(x, y) => x.end < y.end or x.end == y.end and x.index < y.index)
+    for m in here {
+      out.push(m)
+    }
+  }
+  out
+}
+
+private fn better(a: search.Match, b: search.Match, wins: search.Wins) -> Bool {
+  match wins {
+    Longest -> a.start < b.start or a.start == b.start and (a.end > b.end or a.end == b.end and a.index < b.index)
+    FirstInList -> a.start < b.start or a.start == b.start and a.index < b.index
+    EndsFirst -> a.end < b.end or a.end == b.end and (a.start < b.start or a.start == b.start and a.index < b.index)
+  }
+}
+
+private fn chosen(all: List[search.Match], wins: search.Wins, from: Int) -> List[search.Match] {
+  var out: List[search.Match] = []
+  var at = from
+  while true {
+    var best = search.Match(-1, -1, -1)
+    for m in all {
+      if m.start >= at and (best.start < 0 or better(m, best, wins)) {
+        best = m
+      }
+    }
+    if best.start < 0 {
+      return out
+    }
+    out.push(best)
+    at = best.end
+  }
+}
+
+private fn shown(ms: List[search.Match]) -> String {
+  var out: List[String] = []
+  for m in ms {
+    out.push("{m.start}-{m.end}:{m.index}")
+  }
+  out.join(" ")
+}
+
+private fn told(c: Case, seed: Int) -> String {
+  let o = c.options
+  "case {seed}: [{c.words.join("|")}] in \"{c.text}\" case {o.ignore_case} whole {o.whole_words} table {o.table_memory} pairs {o.rare_pairs} piece {o.piece}"
+}
+
+// ================================================================ the tests
+
+private fn check(seed: Int) -> ! {
+  let c = random_case(seed)
+  let w = search.words_with(c.words, c.options)
+  let all = everywhere(c)
+  let best = chosen(all, c.options.wins, 0)
+  let what = told(c, seed)
+  let data = c.text.to_bytes()
+
+  // Everything at once.
+  assert(w.find_all(c.text) == best, "find_all: {shown(w.find_all(c.text))}, not {shown(best)}, {what}")
+  assert(w.find_overlapping_bytes(data) == all, "overlapping: {shown(w.find_overlapping_bytes(data))}, not {shown(all)}, {what}")
+  assert_eq(w.count(c.text), best.len())
+  assert_eq(w.count_overlapping(c.text), all.len())
+  assert_eq(w.contains(c.text), best.len() > 0)
+
+  // From a place, and at a place.
+  var d = Dice(seed)
+  d.roll(data.len() + 2)
+  let from = d.n
+  let nothing = search.Match(-1, -1, -1)
+  assert((w.find_from_bytes(data, from) ?? nothing) == (chosen(all, c.options.wins, from).first() ?? nothing), "from {from}, {what}")
+  var here: List[search.Match] = []
+  for m in all {
+    if m.start == from {
+      here.push(m)
+    }
+  }
+  assert((w.at_bytes(data, from) ?? nothing) == (chosen(here, c.options.wins, from).first() ?? nothing), "at {from}, {what}")
+
+  // Which ones are there.
+  var there: List[Int] = []
+  for i in 0..c.words.len() {
+    for m in all {
+      if m.index == i {
+        there.push(i)
+        break
+      }
+    }
+  }
+  assert(w.indexes_in(c.text) == there, "indexes_in, {what}")
+  assert_eq(w.contains_all(c.text), there.len() == c.words.len())
+
+  // In pieces, of 1 to 40 bytes or up to 2000.
+  for overlapping in [false, true] {
+    var s = overlapping ? w.stream_overlapping() : w.stream()
+    var r = w.replacer_with(fn(m, found) => "<{m.index}:{found.len()}>".to_bytes())
+    var got: List[search.Match] = []
+    var out: List[Byte] = []
+    var at = 0
+    d.roll(2)
+    let most = d.n == 0 ? 40 : 2000
+    while at < data.len() {
+      d.roll(most)
+      let end = at + d.n < data.len() ? at + d.n : data.len()
+      let part = data.slice(at, end)
+      s.add(part)
+      r.add(part)
+      for m in s.found {
+        got.push(m)
+      }
+      out.append(r.out)
+      at = end
+    }
+    s.finish()
+    r.finish()
+    for m in s.found {
+      got.push(m)
+    }
+    out.append(r.out)
+    let want = overlapping ? all : best
+    assert(got == want, "in pieces: {shown(got)}, not {shown(want)}, {what}")
+    let replaced = w.replace_with(c.text, fn(m) => "<{m.index}:{m.len()}>")
+    assert((out.to_bytes().to_string() ?? "") == replaced, "replaced in pieces, {what}")
+  }
+
+  // One word by itself.
+  let word = c.words[0]
+  let f = search.finder_with(word, c.options)
+  let one = Case([word], c.text, c.options)
+  let ones = everywhere(one)
+  let apart = chosen(ones, search.Longest, 0)
+  var places: List[Int] = []
+  for m in apart {
+    places.push(m.start)
+  }
+  assert(f.find_all(c.text) == places, "one word, {what}")
+  places = []
+  for m in ones {
+    places.push(m.start)
+  }
+  assert(f.find_overlapping(c.text) == places, "one word overlapping, {what}")
+  assert_eq(f.count(c.text), apart.len())
+  assert_eq(f.count_overlapping(c.text), ones.len())
+  var last = -1
+  for m in ones {
+    if m.end <= from {
+      last = m.start
+    }
+  }
+  assert((f.find_last_before_bytes(data, from) ?? -1) == last, "the last before {from}, {what}")
+}
+
+private fn check_many(from: Int, to: Int) -> ! {
+  for seed in from..to {
+    check(seed)
+  }
+}
+
+fn test_random_words_1() -> ! {
+  check_many(0, 1000)
+}
+
+fn test_random_words_2() -> ! {
+  check_many(1000, 2000)
+}
+
+fn test_random_words_3() -> ! {
+  check_many(2000, 3000)
+}

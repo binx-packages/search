@@ -1,0 +1,237 @@
+/*
+  others_test.bx: the same answers as Rust, Go and PHP. testdata/README.md
+  says where each file comes from.
+*/
+
+import fs
+import search
+
+private fn words_of(field: String) -> List[String] {
+  field == "" ? [] : field.split("|")
+}
+
+// Every way to build the words: with the fast table or without it, looking
+// for pairs of rare bytes or not, and reading a few bytes at once or many.
+private fn ways(wins: search.Wins, ignore_case: Bool) -> List[search.Options] {
+  [
+    search.Options(wins: wins, ignore_case: ignore_case),
+    search.Options(wins: wins, ignore_case: ignore_case, rare_pairs: 0),
+    search.Options(wins: wins, ignore_case: ignore_case, table_memory: 0),
+    search.Options(wins: wins, ignore_case: ignore_case, rare_pairs: 0, piece: 1),
+  ]
+}
+
+// Matches as the files write them: the word, the start and the end.
+private fn shown(ms: List[search.Match]) -> String {
+  var out: List[String] = []
+  for m in ms {
+    out.push("{m.index}:{m.start}:{m.end}")
+  }
+  out.join(" ")
+}
+
+private fn numbers(xs: List[Int]) -> String {
+  var out: List[String] = []
+  for x in xs {
+    out.push("{x}")
+  }
+  out.join(" ")
+}
+
+// ================================================================ aho-corasick's own tests
+
+fn test_the_tables_of_aho_corasick() -> ! {
+  // Which groups hold for which choice: the lists at the top of its tests.rs.
+  let every = ["BASICS", "NON_OVERLAPPING", "REGRESSION"]
+  let longest = ["LEFTMOST", "LEFTMOST_LONGEST"]
+  let first = ["LEFTMOST", "LEFTMOST_FIRST"]
+  let standard = ["STANDARD"]
+  let overlapping = ["BASICS", "OVERLAPPING", "REGRESSION"]
+  let folded = ["ASCII_CASE_INSENSITIVE", "ASCII_CASE_INSENSITIVE_NON_OVERLAPPING"]
+  var ran = 0
+
+  for line in fs.lines("testdata/aho-corasick.txt") {
+    let f = line.split("\t")
+    let group = f[0]
+    let words = words_of(f[2])
+    let empty = words.contains("") or f[2] == "" and f[4] != ""
+    if empty {
+      // An empty word is refused here.
+      continue
+    }
+
+    if every.contains(group) or longest.contains(group) or folded.contains(group) {
+      for o in ways(search.Longest, folded.contains(group)) {
+        assert_eq("{f[1]} {shown(search.words_with(words, o)?.find_all(f[3]))}", "{f[1]} {f[4]}")
+        ran += 1
+      }
+    }
+    if every.contains(group) or first.contains(group) or folded.contains(group) {
+      for o in ways(search.FirstInList, folded.contains(group)) {
+        assert_eq("{f[1]} {shown(search.words_with(words, o)?.find_all(f[3]))}", "{f[1]} {f[4]}")
+        ran += 1
+      }
+    }
+    if every.contains(group) or standard.contains(group) or folded.contains(group) {
+      for o in ways(search.EndsFirst, folded.contains(group)) {
+        assert_eq("{f[1]} {shown(search.words_with(words, o)?.find_all(f[3]))}", "{f[1]} {f[4]}")
+        ran += 1
+      }
+    }
+    if overlapping.contains(group) or group == "ASCII_CASE_INSENSITIVE_OVERLAPPING" {
+      for o in ways(search.Longest, group == "ASCII_CASE_INSENSITIVE_OVERLAPPING") {
+        let got = shown(search.words_with(words, o)?.find_overlapping(f[3]))
+        assert_eq("{f[1]} {got}", "{f[1]} {by_start(f[4])}")
+        ran += 1
+      }
+    }
+
+    // The anchored ones: each match starts where the one before ended.
+    if group.starts_with("ANCHORED_") and group != "ANCHORED_OVERLAPPING" or group == "STANDARD_ANCHORED" {
+      for wins in [search.Longest, search.FirstInList, search.EndsFirst] {
+        let only = match wins {
+          Longest -> group.contains("FIRST") or group == "STANDARD_ANCHORED"
+          FirstInList -> group.contains("LONGEST") or group == "STANDARD_ANCHORED"
+          EndsFirst -> group.contains("LEFTMOST")
+        }
+        if only {
+          continue
+        }
+        for o in ways(wins, false) {
+          assert_eq("{f[1]} {shown(one_after_another(search.words_with(words, o), f[3]))}", "{f[1]} {f[4]}")
+          ran += 1
+        }
+      }
+    }
+  }
+  assert(ran > 1000, "only {ran} were run")
+}
+
+private fn one_after_another(w: search.Words, text: String) -> List[search.Match] {
+  var out: List[search.Match] = []
+  var at = 0
+  while true {
+    match w.at(text, at) {
+      some(m) -> {
+        out.push(m)
+        at = m.end
+      }
+      none -> return out
+    }
+  }
+}
+
+// Rust gives overlapping matches by where they end; here it's by where they
+// start, then the shortest first.
+private fn by_start(field: String) -> String {
+  var items = words_of(field.replace(" ", "|"))
+  items.sort_by(fn(x) -> Int {
+    let p = x.split(":")
+    let start = p[1].to_int() ?? 0
+    let end = p[2].to_int() ?? 0
+    (start * 1000 + end) * 1000 + (p[0].to_int() ?? 0)
+  })
+  items.join(" ")
+}
+
+fn test_the_table_of_memchr() -> ! {
+  for line in fs.lines("testdata/memchr.txt") {
+    let f = line.split("\t")
+    let first = f[2].to_int() ?? -1
+    let last = f[3].to_int() ?? -1
+
+    // As memchr's own tests do: with up to 34 more characters on either
+    // side.
+    for pad in 0..35 {
+      let before = "#".repeat(pad)
+      let w = search.finder(f[0])
+      let left = "{before}{f[1]}"
+      assert_eq(w.find(left) ?? -1, first < 0 ? -1 : f[0] == "" ? 0 : pad + first)
+      assert_eq(w.find_last(left) ?? -1, last < 0 ? -1 : pad + last)
+      let right = "{f[1]}{before}"
+      assert_eq(w.find(right) ?? -1, first)
+      assert_eq(w.find_last(right) ?? -1, f[0] == "" ? right.len() : last)
+    }
+  }
+}
+
+// ================================================================ random texts
+
+fn test_the_same_as_rust() -> ! {
+  var ran = 0
+  for line in fs.lines("testdata/rust.txt.gz") {
+    let f = line.split("\t")
+    let fold = f[0] == "0"
+    let words = words_of(f[1])
+    let text = f[2]
+    let want = [f[3], f[4], f[5]]
+    let wins = [search.Longest, search.FirstInList, search.EndsFirst]
+    for i in 0..3 {
+      for o in ways(wins[i], fold) {
+        assert_eq(shown(search.words_with(words, o)?.find_all(text)), want[i])
+      }
+    }
+    for o in ways(search.Longest, fold) {
+      assert_eq(shown(search.words_with(words, o)?.find_overlapping(text)), f[6])
+    }
+    let w = search.finder(words[0])
+    assert_eq(numbers(w.find_all(text)), f[7])
+    assert_eq("{w.find_last(text) ?? -1}", f[8])
+    assert_eq(w.split_last_n(text, 3).join("|"), f[9])
+    ran += 1
+  }
+  assert_eq(ran, 1000)
+}
+
+fn test_the_same_as_go() -> ! {
+  var ran = 0
+  for line in fs.lines("testdata/go.txt.gz") {
+    let f = line.split("\t")
+    let words = words_of(f[0])
+    let text = f[1]
+    let word = words[0]
+
+    var with: List[String] = []
+    for i in 0..words.len() {
+      with.push("<{i}>")
+    }
+    for o in ways(search.FirstInList, false) {
+      let w = search.words_with(words, o)
+      assert_eq(w.replace_each(text, with)?, f[2])
+      assert_eq(numbers(w.indexes_in(text)), f[12])
+    }
+
+    let w = search.finder(word)
+    assert_eq("{w.count(text)}", f[3])
+    assert_eq("{w.find_last(text) ?? -1}", f[4])
+    assert_eq(w.split_n(text, 3).join("|"), f[5])
+
+    assert_eq(w.split_after(text).join("|"), f[6])
+    assert_eq(w.replace_n(text, "*", 2), f[7])
+
+    let set = search.chars(word)
+    assert_eq("{set.find(text) ?? -1}", f[8])
+    assert_eq("{set.find_last(text) ?? -1}", f[9])
+    assert_eq("{set.find_other(text) ?? -1}", f[10])
+    assert_eq("{set.find_last_other(text) ?? -1}", f[11])
+    ran += 1
+  }
+  assert_eq(ran, 1000)
+}
+
+fn test_the_same_as_php() -> ! {
+  var ran = 0
+  for line in fs.lines("testdata/php.txt.gz") {
+    let f = line.split("\t")
+    let words = words_of(f[0])
+    var pairs: Map[String, String] = {}
+    for i in 0..words.len() {
+      pairs[words[i]] = "<{i}>"
+    }
+    assert_eq(search.replace(f[1], pairs), f[2])
+    let w = search.finder_with(words[0], search.Options(ignore_case: true))
+    assert_eq(w.replace(f[1], "*"), f[3])
+    ran += 1
+  }
+  assert_eq(ran, 500)
+}

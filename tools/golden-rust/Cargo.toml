@@ -1,0 +1,11 @@
+[package]
+name = "golden-rust"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# What Rust's aho-corasick, memchr and str answer for random texts:
+#   cd tools/golden-rust && cargo run --release | gzip -9n > ../../testdata/rust.txt.gz
+[dependencies]
+aho-corasick = "=1.1.5"
+memchr = "=2.8.4"

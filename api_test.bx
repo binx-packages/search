@@ -1,0 +1,474 @@
+/*
+  api_test.bx: every function and setting, with the README's examples.
+*/
+
+import process
+import search
+
+private fn shown(ms: List[search.Match]) -> String {
+  var out: List[String] = []
+  for m in ms {
+    out.push("{m.start}-{m.end}:{m.index}")
+  }
+  out.join(" ")
+}
+
+private fn bytes(xs: List[Int]) -> Bytes {
+  Bytes.from_list(xs) ?? "".to_bytes()
+}
+
+// ================================================================ in one line
+
+fn test_is_any_word_there() {
+  let comment = "Gagnez au casino en ligne"
+  assert(search.contains_any(comment, ["loterie", "casino"]))
+  assert(not search.contains_any(comment, ["loterie", "crypto"]))
+  assert(search.contains_all(comment, ["casino", "ligne"]))
+  assert(not search.contains_all(comment, ["casino", "crypto"]))
+
+  // An empty word is never found, and no words are all there.
+  assert(not search.contains_any(comment, []))
+  assert(not search.contains_any(comment, [""]))
+  assert(search.contains_all(comment, []))
+  assert(not search.contains_all(comment, ["casino", ""]))
+
+  // More words than are tried one by one.
+  let nine = ["un", "deux", "trois", "quatre", "cinq", "six", "sept", "huit", "neuf"]
+  assert(search.contains_any("de un à neuf", nine))
+  assert(not search.contains_any("dix", nine))
+  assert(search.contains_all(nine.join(" "), nine))
+  assert(not search.contains_all("de un à neuf", nine))
+  var with_empty = nine
+  with_empty.push("")
+  assert(search.contains_any("huit", with_empty))
+
+  // A long text.
+  let long = "Laval ".repeat(1000)
+  assert(search.contains_any(long, ["Lévis", "l L"]))
+  assert(not search.contains_all(long, ["Laval", "Lévis"]))
+}
+
+fn test_starts_and_ends() {
+  assert(search.starts_with_any("https://example.com", ["http://", "https://"]))
+  assert(not search.starts_with_any("ftp://example.com", ["", "http://", "https://"]))
+  assert(search.ends_with_any("photo.webp", [".jpg", ".webp"]))
+  assert(not search.ends_with_any("photo.exe", ["", ".jpg", ".webp"]))
+}
+
+fn test_places_in_one_line() {
+  assert_eq(search.find_from("Laval, Lévis, Laval", "Laval", 1), 15)
+  assert_eq(search.find_from("Laval", "Laval", 1), none)
+  assert_eq(search.find_last("Laval, Lévis, Laval", "Laval"), 15)
+  assert_eq(search.find_all("banana", "an"), [1, 3])
+  assert_eq(search.count("banana", "an"), 2)
+}
+
+fn test_parts_of_a_text() {
+  let mail = "ana@mail@example.com"
+  assert_eq(search.before(mail, "@"), "ana")
+  assert_eq(search.before_last(mail, "@"), "ana@mail")
+  assert_eq(search.after(mail, "@"), "mail@example.com")
+  assert_eq(search.after_last(mail, "@"), "example.com")
+  assert_eq(search.before("Laval", "@"), "Laval")
+  assert_eq(search.before_last("Laval", "@"), "Laval")
+  assert_eq(search.after("Laval", "@"), "Laval")
+  assert_eq(search.after_last("Laval", "@"), "Laval")
+  assert_eq(search.between("[Laval] [QC]", "[", "]"), "Laval")
+  assert_eq(search.between("Laval] QC", "[", "]"), none)
+  assert_eq(search.between("] [Laval", "[", "]"), none)
+}
+
+fn test_replacing_in_one_line() {
+  let text = "Hi all, I said"
+  assert_eq(search.replace(text, {"Hi": "Hello", "Hello": "Hi", "a": "A"}), "Hello All, I sAid")
+  assert_eq(search.replace(text, {"": "x"}), text)
+  assert_eq(search.replace(text, {}), text)
+  assert_eq(search.replace(text, {"zz": "y"}), text)
+  assert_eq(search.replace_first("a-b-c", "-", "+"), "a+b-c")
+  assert_eq(search.replace_last("a-b-c", "-", "+"), "a-b+c")
+  assert_eq(search.replace_last("abc", "-", "+"), "abc")
+  assert_eq(search.remove("1 234,56 $", [" ", "$"]), "1234,56")
+  assert_eq(search.remove("Laval", [""]), "Laval")
+}
+
+fn test_filling_in() {
+  let values = {"name": 'Ana {city}', "city": "Laval"}
+  assert_eq(search.fill('Bonjour {name}, de {city}! {other}', values), 'Bonjour Ana {city}, de Laval! {other}')
+  assert_eq(search.fill_with("Bonjour :name", {"name": "Ana"}, ":", ""), "Bonjour Ana")
+}
+
+fn test_showing() {
+  let text = "La <b>Poutine</b> de Laval & \"l'autre\""
+  assert_eq(
+    search.highlight(text, ["poutine", "laval"]),
+    "La &lt;b&gt;<mark>Poutine</mark>&lt;/b&gt; de <mark>Laval</mark> &amp; &quot;l&#39;autre&quot;",
+  )
+  assert_eq(search.highlight("Laval", []), "Laval")
+  let w = search.must(["Laval"])
+  assert_eq(w.highlight_as("à Laval", "<b class=\"hit\">", "</b>"), "à <b class=\"hit\">Laval</b>")
+  assert_eq(w.wrap("à Laval", "**", "**"), "à **Laval**")
+}
+
+fn test_excerpts() {
+  let text = "Le marché ouvre à huit heures. La poutine de Laval est servie toute la nuit, été comme hiver."
+  let w = search.must(["Laval"])
+  assert_eq(search.excerpt(text, ["LAVAL"]), text)
+  assert_eq(search.excerpt(text, ["Lévis"]), none)
+  assert_eq(w.excerpt_with(text, search.Excerpt(radius: 12)), "...poutine de Laval est servie...")
+  assert_eq(w.excerpt_with(text, search.Excerpt(radius: 13, cut_words: true)), "...a poutine de Laval est servie t...")
+  assert_eq(w.excerpt_with(text, search.Excerpt(radius: 0, omission: "…")), "…Laval…")
+
+  // No space to cut at: the characters asked for, letters whole.
+  assert_eq(w.excerpt_with("éééééLavaléééééé", search.Excerpt(radius: 2)), "...ééLavaléé...")
+  assert_eq(w.excerpt_with("Laval", search.Excerpt(radius: 2)), "Laval")
+}
+
+// ================================================================ one word
+
+fn test_a_finder() {
+  let f = search.finder("ana")
+  let text = "banana, ananas"
+  assert(f.contains(text))
+  assert(not f.contains("Laval"))
+  assert_eq(f.find(text), 1)
+  assert_eq(f.find_from(text, 2), 3)
+  assert_eq(f.find_from(text, -5), 1)
+  assert_eq(f.find_from(text, 50), none)
+  assert_eq(f.find_last(text), 10)
+  assert_eq(f.find_last_before(text, 6), 3)
+  assert_eq(f.find_last_before(text, 99), 10)
+  assert_eq(f.find_last_before(text, 2), none)
+  assert_eq(f.find_last_before(text, -2), none)
+  assert_eq(f.find_all(text), [1, 8])
+  assert_eq(f.find_overlapping(text), [1, 3, 8, 10])
+  assert_eq(f.count(text), 2)
+  assert_eq(f.count_overlapping(text), 4)
+  assert_eq(f.replace(text, "o"), "bona, onas")
+  assert_eq(f.replace_n(text, "o", 1), "bona, ananas")
+  assert_eq(f.replace_n(text, "o", 0), text)
+  assert_eq(f.replace_last(text, "o"), "banana, anos")
+  assert_eq(f.replace("Laval", "o"), "Laval")
+}
+
+fn test_splitting_on_a_word() {
+  let f = search.finder(", ")
+  let text = "Laval, Lévis, Gatineau"
+  assert_eq(f.split(text), ["Laval", "Lévis", "Gatineau"])
+  assert_eq(f.split_n(text, 2), ["Laval", "Lévis, Gatineau"])
+  assert_eq(f.split_n(text, 1), [text])
+  assert_eq(f.split_n(text, 0), [])
+  assert_eq(f.split_last_n(text, 2), ["Laval, Lévis", "Gatineau"])
+  assert_eq(f.split_last_n(text, 9), ["Laval", "Lévis", "Gatineau"])
+  assert_eq(f.split_last_n(text, 0), [])
+  assert_eq(f.split_after(text), ["Laval, ", "Lévis, ", "Gatineau"])
+  assert_eq(f.split_bytes("a, b".to_bytes()), ["a".to_bytes(), "b".to_bytes()])
+
+  match search.finder("=").cut("total=14=37") {
+    some(c) -> assert_eq("{c.before} {c.after}", "total 14=37")
+    none -> assert(false)
+  }
+  match search.finder("=").cut_last("total=14=37") {
+    some(c) -> assert_eq("{c.before} {c.after}", "total=14 37")
+    none -> assert(false)
+  }
+  assert_eq(search.finder("=").cut("Laval"), none)
+}
+
+fn test_an_empty_word() {
+  let f = search.finder("")
+  assert(f.contains(""))
+  assert_eq(f.find("été"), 0)
+  assert_eq(f.find_from("été", 1), 2)
+  assert_eq(f.find_from("été", 6), none)
+  assert_eq(f.find_all("été"), [0, 2, 3, 5])
+  assert_eq(f.count("été"), 4)
+  assert_eq(f.find_last("été"), 5)
+  assert_eq(f.find_last_before("été", 4), 3)
+  assert_eq(f.find_last_before("été", -1), none)
+  assert_eq(f.replace("été", "-"), "-é-t-é-")
+  assert_eq(f.split("été"), ["", "é", "t", "é", ""])
+  assert_eq(f.split_last_n("été", 3), ["ét", "é", ""])
+}
+
+fn test_a_finder_with_settings() {
+  let any_case = search.finder_with("LAVAL", search.Options(ignore_case: true))
+  assert_eq(any_case.find_all("laval Laval LAVAL laVAl lavas"), [0, 6, 12, 18])
+  assert_eq(any_case.find_last("laval lavas"), 0)
+  assert_eq(search.finder_with("a", search.Options(ignore_case: true)).count("Aa bA"), 3)
+
+  // Only A to Z: an accented capital is another letter.
+  let school = search.finder_with("école", search.Options(ignore_case: true))
+  assert(school.contains("éCOLE"))
+  assert(not school.contains("École"))
+
+  let whole = search.Options(whole_words: true)
+  assert_eq(search.finder_with("Laval", whole).find_all("Lavallois, Laval, éLaval Laval_ (Laval)"), [11, 34])
+  assert_eq(search.finder_with("Saint", whole).find("Saint-Laurent"), 0)
+  let dash = search.Options(whole_words: true, word_chars: "-’")
+  assert_eq(search.finder_with("Saint", dash).find("Saint-Laurent, d’Saint, Saint"), 26)
+  assert_eq(search.finder_with("Laval", whole).find_last("Laval, Lavallois"), 0)
+}
+
+fn test_a_finder_of_bytes() {
+  // A PNG's first bytes; they aren't text.
+  let png = bytes([0x89, 0x50, 0x4E, 0x47])
+  let data = bytes([0, 1, 0x89, 0x50, 0x4E, 0x47, 0x89, 0x50, 0x4E, 0x47, 2])
+  let f = search.finder_bytes(png, search.Options())
+  assert(f.contains_bytes(data))
+  assert_eq(f.find_bytes(data), 2)
+  assert_eq(f.find_from_bytes(data, 3), 6)
+  assert_eq(f.find_last_bytes(data), 6)
+  assert_eq(f.find_last_before_bytes(data, 9), 2)
+  assert_eq(f.find_all_bytes(data), [2, 6])
+  assert_eq(f.find_overlapping_bytes(data), [2, 6])
+  assert_eq(f.count_bytes(data), 2)
+  assert_eq(f.count_overlapping_bytes(data), 2)
+  assert_eq(f.replace_bytes(data, bytes([7])), bytes([0, 1, 7, 7, 2]))
+  assert_eq(f.replace_n_bytes(data, bytes([7]), 1), bytes([0, 1, 7, 0x89, 0x50, 0x4E, 0x47, 2]))
+  assert_eq(f.split_bytes(data).len(), 3)
+
+  // Half a letter is never found in a String, so nothing cuts one.
+  let half = search.finder_bytes(bytes([0xC3]), search.Options())
+  assert(half.contains_bytes("é".to_bytes()))
+  assert(not half.contains("é"))
+  assert_eq(half.find("é"), none)
+  assert_eq(half.find_last("é"), none)
+  assert_eq(half.find_all("é"), [])
+  assert_eq(half.find_overlapping("é"), [])
+  assert_eq(half.count("é"), 0)
+  assert_eq(half.count_overlapping("é"), 0)
+  assert_eq(half.replace("é", "x"), "é")
+  assert_eq(half.split("é"), ["é"])
+}
+
+// ================================================================ some characters
+
+fn test_some_characters() {
+  let marks = search.chars(",;…")
+  let text = "Laval; Lévis, Gatineau… QC"
+  assert(marks.contains(text))
+  assert(not marks.contains("Laval"))
+  assert_eq(marks.find(text), 5)
+  assert_eq(marks.find_from(text, 6), 13)
+  assert_eq(marks.find_from(text, -1), 5)
+  assert_eq(marks.find_from("Laval", 9), none)
+  assert_eq(marks.find_last(text), 23)
+  assert_eq(marks.find_last("Laval"), none)
+  assert_eq(marks.find_all(text), [5, 13, 23])
+  assert_eq(marks.count(text), 3)
+  assert_eq(marks.split(text), ["Laval", " Lévis", " Gatineau", " QC"])
+
+  let digits = search.chars("0123456789é")
+  assert_eq(digits.find_other("2026é x"), 6)
+  assert_eq(digits.find_other("2026é"), none)
+  assert_eq(digits.find_last_other("x é2026é"), 1)
+  assert_eq(digits.find_last_other("2026é"), none)
+  assert_eq(digits.find_last_other("2026à"), 4)
+
+  // 'è' starts with the same byte as 'é'.
+  let one = search.chars("é")
+  assert_eq(one.find("è é"), 3)
+  assert_eq(one.find_all("èéè"), [2])
+  assert_eq(one.count("èéè"), 1)
+}
+
+fn test_some_bytes() {
+  let ends = search.any_byte([10, 13])
+  let data = "un\r\ndeux".to_bytes()
+  assert_eq(ends.find_from_bytes(data, 0), 2)
+  assert_eq(ends.find_last_bytes(data), 3)
+  assert_eq(ends.find_all_bytes(data), [2, 3])
+  assert_eq(ends.count_bytes(data), 2)
+  assert_eq(ends.find_other_bytes("\n\nx".to_bytes()), 2)
+  assert_eq(ends.find_last_other_bytes("x\n\n".to_bytes()), 0)
+  assert_eq(search.any_byte([300, -1]).find_from_bytes(data, 0), none)
+  assert_eq(search.any_byte([0xFF]).find_last_other_bytes(bytes([0xC3, 0xFF])), 0)
+
+  // Few characters in a long text pass over it by blocks.
+  let long = "{"Laval ".repeat(20_000)}<{"Laval ".repeat(5000)}"
+  assert_eq(search.chars("<>").find(long), 120_000)
+  assert_eq(search.chars("<>").find_from(long, 120_001), none)
+}
+
+fn test_a_rule_for_characters() {
+  let upper = fn(c: Int) => c >= 65 and c <= 90
+  assert_eq(search.find_where("à Laval, QC", upper), 3)
+  assert_eq(search.find_last_where("à Laval, QC à", upper), 11)
+  assert_eq(search.find_where("à", upper), none)
+  assert_eq(search.find_last_where("à", upper), none)
+  assert_eq(search.find_last_where("a😀b", fn(c) => c > 0xFFFF), 1)
+}
+
+// ================================================================ many words
+
+fn test_many_words() -> ! {
+  let w = search.words(["Saint", "Saint-Laurent", "Laval", "aval", "rent"])
+  let text = "Saint-Laurent, Laval, Saint"
+  assert(w.contains(text))
+  assert_eq(shown(w.find_all(text)), "0-13:1 15-20:2 22-27:0")
+  assert_eq(shown(w.find_overlapping("Saint-Laurent, Laval")), "0-5:0 0-13:1 9-13:4 15-20:2 16-20:3")
+  assert_eq(w.count(text), 3)
+  assert_eq(w.count_overlapping(text), 6)
+  assert_eq(w.find(text), search.Match(0, 13, 1))
+  assert_eq(w.find_from(text, 1), search.Match(9, 13, 4))
+  assert_eq(w.find_from(text, -1), search.Match(0, 13, 1))
+  assert_eq(w.find("Lévis"), none)
+  assert_eq(w.at(text, 15), search.Match(15, 20, 2))
+  assert_eq(w.at(text, 14), none)
+  assert_eq(w.at(text, -1), none)
+  assert_eq(w.at(text, 99), none)
+  assert_eq(w.found_in(text), ["Saint", "Saint-Laurent", "Laval", "aval", "rent"])
+  assert_eq(w.indexes_in("aval"), [3])
+  assert(w.contains_all(text))
+  assert_eq(w.missing_from("Laval"), ["Saint", "Saint-Laurent", "rent"])
+
+  let m = w.find(text) ?? search.Match(0, 0, 0)
+  assert_eq(m.len(), 13)
+  assert_eq(m.of(text), "Saint-Laurent")
+  assert_eq(m.of_bytes(text.to_bytes()), "Saint-Laurent".to_bytes())
+  assert_eq(w.word(m.index), "Saint-Laurent")
+
+  assert_eq(w.len(), 5)
+  assert_eq(w.shortest(), 4)
+  assert_eq(w.longest(), 13)
+  assert(w.memory() > 1000)
+  assert(w.all_in_table())
+  assert(not search.words_with(["Laval"], search.Options(table_memory: 0))?.all_in_table())
+}
+
+fn test_who_wins() -> ! {
+  let list = ["Mont", "Montréal", "ré"]
+  let text = "Montréal"
+  let first = search.words_with(list, search.Options(wins: search.FirstInList))
+  let ends = search.words_with(list, search.Options(wins: search.EndsFirst))
+  assert_eq(shown(search.words(list)?.find_all(text)), "0-9:1")
+  assert_eq(shown(first.find_all(text)), "0-4:0 4-7:2")
+  assert_eq(shown(ends.find_all(text)), "0-4:0 4-7:2")
+  let nested = search.words_with(["abcd", "bc"], search.Options(wins: search.EndsFirst))
+  assert_eq(shown(nested.find_all("abcd")), "1-3:1")
+}
+
+fn test_replacing_many() -> ! {
+  let w = search.words(["Mtl", "Qc"])
+  assert_eq(w.replace("Mtl, Qc", "?"), "?, ?")
+  assert_eq(w.remove("Mtl, Qc"), ", ")
+  assert_eq(w.replace_each("Mtl, Qc", ["Montréal", "Québec"])?, "Montréal, Québec")
+  assert_eq(w.replace_with("Mtl, Qc", fn(m) => "{m.index}"), "0, 1")
+  assert_eq(w.mask("à Mtl!", "*"), "à ***!")
+  assert_eq(search.must(["été"]).mask("l'été", "•"), "l'•••")
+  assert_eq(w.split("un Mtl deux Qc trois"), ["un ", " deux ", " trois"])
+  assert_eq(w.split_n("un Mtl deux Qc trois", 2), ["un ", " deux Qc trois"])
+  assert_eq(w.split_n("un Mtl deux", 0), [])
+
+  // Long pieces and long replacements.
+  let long = "x".repeat(100)
+  assert_eq(w.replace("{long}Mtl{long}", long), long.repeat(3))
+
+  match w.replace_each("Mtl", ["Montréal"]) {
+    ok(_) -> assert(false)
+    err(e) -> assert_eq(e.message, "search: there are 2 words and 1 texts to put in their places")
+  }
+}
+
+fn test_many_words_in_bytes() -> ! {
+  let list = [bytes([0xC3]), "Laval".to_bytes(), bytes([1, 2])]
+  let w = search.words_bytes(list, search.Options())
+  let data = "é Laval".to_bytes() + bytes([1, 2])
+  assert(w.contains_bytes(data))
+  assert_eq(shown(w.find_all_bytes(data)), "0-1:0 3-8:1 8-10:2")
+  assert_eq(shown(w.find_overlapping_bytes(data)), "0-1:0 3-8:1 8-10:2")
+  assert_eq(w.find_bytes(data), search.Match(0, 1, 0))
+  assert_eq(w.find_from_bytes(data, 1), search.Match(3, 8, 1))
+  assert_eq(w.at_bytes(data, 8), search.Match(8, 10, 2))
+  assert_eq(w.count_bytes(data), 3)
+  assert_eq(w.count_overlapping_bytes(data), 3)
+  assert_eq(w.indexes_in_bytes(data), [0, 1, 2])
+  assert_eq(w.replace_bytes(data, bytes([9])), bytes([9, 0xA9, 32, 9, 9]))
+  assert_eq(w.replace_each_bytes(data, [bytes([7]), bytes([8]), bytes([9])])?, bytes([7, 0xA9, 32, 8, 9]))
+  assert_eq(w.replace_with_bytes(data, fn(m) => bytes([m.len()])), bytes([1, 0xA9, 32, 5, 2]))
+  assert_eq(w.split_bytes(data), [bytes([]), bytes([0xA9, 32]), bytes([]), bytes([])])
+
+  // In a String, the half letter is never found, so é stays whole.
+  assert_eq(shown(w.find_all("é Laval")), "3-8:1")
+  assert_eq(w.replace("é Laval", "x"), "é x")
+  assert_eq(w.word(0), "")
+
+  // Nothing but such words.
+  let broken = search.words_bytes([bytes([0xC3])], search.Options())
+  assert(not broken.contains("é"))
+  assert_eq(broken.at("é", 0), none)
+  assert_eq(broken.missing_from("é"), [""])
+}
+
+fn test_whole_words() -> ! {
+  let options = search.Options(whole_words: true, ignore_case: true)
+  let w = search.words_with(["new", "new york", "c++", "été"], options)
+  assert_eq(w.found_in("New Yorkers, C++!"), ["new", "c++"])
+  assert_eq(shown(w.find_all("New Yorkers")), "0-3:0")
+  assert_eq(shown(w.find_all("new york")), "0-8:1")
+  assert_eq(shown(w.find_all("news c++11 étés")), "")
+  assert_eq(shown(w.find_all("l'été… (été)")), "2-7:3 12-17:3")
+  assert_eq(shown(w.find_overlapping("new york")), "0-3:0 0-8:1")
+  assert_eq(w.count_overlapping("snew"), 0)
+  assert_eq(w.found_in("snew"), [])
+
+  // A letter made of two characters, e and an accent, is a letter.
+  let cafe = search.words_with(["cafe"], options)
+  assert(not cafe.contains("cafe" + (bytes([0xCC, 0x81]).to_string() ?? "")))
+  assert(cafe.contains("cafe😀"))
+
+  // Broken bytes around a word aren't letters.
+  assert(cafe.contains_bytes(bytes([0x80]) + "cafe".to_bytes() + bytes([0xE9])))
+  assert(cafe.contains_bytes(bytes([0xE9, 0x41]) + " cafe".to_bytes() + bytes([0xE9, 0x41, 0x41])))
+}
+
+fn test_no_words() -> ! {
+  let w = search.words([])
+  assert(not w.contains("Laval"))
+  assert_eq(w.find_all("Laval").len(), 0)
+  assert_eq(w.found_in("Laval"), [])
+  assert(w.contains_all("Laval"))
+  assert_eq(w.at("Laval", 0), none)
+  assert_eq(w.replace("Laval", "x"), "Laval")
+  assert_eq(w.shortest() + w.longest(), 0)
+}
+
+// ================================================================ what's refused
+
+private fn reason(made: search.Words!) -> String {
+  match made {
+    ok(_) -> "fine"
+    err(e) -> match e.kind {
+      Invalid -> "Invalid: {e.message}"
+      _ -> e.message
+    }
+  }
+}
+
+fn test_what_is_refused() {
+  assert_eq(reason(search.words(["Laval", ""])), "Invalid: search: word 1 of the list is empty")
+  for o in [
+    search.Options(piece: 0),
+    search.Options(rare_pairs: -1),
+    search.Options(table_memory: -1),
+  ] {
+    assert_eq(reason(search.words_with(["Laval"], o)), "Invalid: search: a setting is too small")
+  }
+  let long = "Montréal ".repeat(100)
+  assert_eq(
+    reason(search.words_with([long], search.Options(max_memory: 100_000))),
+    "Invalid: search: these words need more memory than max_memory allows (100000 bytes)",
+  )
+}
+
+fn test_must_stops_with_the_reason() {
+  let p = spawn build_a_mistake()
+  match p.wait() {
+    Crashed(message) -> assert(message.contains("search: word 0 of the list is empty"), message)
+    _ -> assert(false)
+  }
+}
+
+private fn build_a_mistake() {
+  let _ = search.must([""])
+}
