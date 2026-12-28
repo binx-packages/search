@@ -5,7 +5,7 @@
   strtr(text, [word 0 => "<0>", word 1 => "<1>"...]), and str_ireplace of the
   first word by "*".
 
-    php tools/golden.php | gzip -9n > testdata/php.txt.gz
+    php tools/golden.php | gzip -9n > tests/data/php.txt.gz
 */
 mt_srand(1642);
 $letters = [

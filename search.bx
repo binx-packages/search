@@ -15,14 +15,11 @@
     - many words: Words
     - pieces that arrive one by one: Stream and Replacer
 
-  The searches themselves are in needle.bx (one word), automaton.bx (many)
-  and blocks.bx (passing over text that can't match).
+  The searches themselves are in the folder matching: needle.bx (one word),
+  automaton.bx (many) and blocks.bx (passing over text that can't match).
 */
 
-import automaton
-import blocks
-import edges
-import needle
+import matching.{automaton, blocks, edges, needle}
 
 // ================================================================ in one line: is it there?
 

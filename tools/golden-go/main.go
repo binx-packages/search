@@ -10,7 +10,7 @@
 //	LastIndexFunc for a letter that isn't one of them,
 //	the words cloudflare's Match says are there (their numbers, in order)
 //
-//	cd tools/golden-go && go run . | gzip -9n > ../../testdata/go.txt.gz
+//	cd tools/golden-go && go run . | gzip -9n > ../../tests/data/go.txt.gz
 package main
 
 import (

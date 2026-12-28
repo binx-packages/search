@@ -5,7 +5,7 @@
   every setting that changes how the work is done.
 */
 
-import edges
+import matching.{edges}
 import search
 
 // ================================================================ random texts

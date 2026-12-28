@@ -1,5 +1,5 @@
 /*
-  others_test.bx: the same answers as Rust, Go and PHP. testdata/README.md
+  others_test.bx: the same answers as Rust, Go and PHP. tests/data/README.md
   says where each file comes from.
 */
 
@@ -50,7 +50,7 @@ fn test_the_tables_of_aho_corasick() -> ! {
   let folded = ["ASCII_CASE_INSENSITIVE", "ASCII_CASE_INSENSITIVE_NON_OVERLAPPING"]
   var ran = 0
 
-  for line in fs.lines("testdata/aho-corasick.txt") {
+  for line in fs.lines("tests/data/aho-corasick.txt") {
     let f = line.split("\t")
     let group = f[0]
     let words = words_of(f[2])
@@ -135,7 +135,7 @@ private fn by_start(field: String) -> String {
 }
 
 fn test_the_table_of_memchr() -> ! {
-  for line in fs.lines("testdata/memchr.txt") {
+  for line in fs.lines("tests/data/memchr.txt") {
     let f = line.split("\t")
     let first = f[2].to_int() ?? -1
     let last = f[3].to_int() ?? -1
@@ -159,7 +159,7 @@ fn test_the_table_of_memchr() -> ! {
 
 fn test_the_same_as_rust() -> ! {
   var ran = 0
-  for line in fs.lines("testdata/rust.txt.gz") {
+  for line in fs.lines("tests/data/rust.txt.gz") {
     let f = line.split("\t")
     let fold = f[0] == "0"
     let words = words_of(f[1])
@@ -185,7 +185,7 @@ fn test_the_same_as_rust() -> ! {
 
 fn test_the_same_as_go() -> ! {
   var ran = 0
-  for line in fs.lines("testdata/go.txt.gz") {
+  for line in fs.lines("tests/data/go.txt.gz") {
     let f = line.split("\t")
     let words = words_of(f[0])
     let text = f[1]
@@ -221,7 +221,7 @@ fn test_the_same_as_go() -> ! {
 
 fn test_the_same_as_php() -> ! {
   var ran = 0
-  for line in fs.lines("testdata/php.txt.gz") {
+  for line in fs.lines("tests/data/php.txt.gz") {
     let f = line.split("\t")
     let words = words_of(f[0])
     var pairs: Map[String, String] = {}

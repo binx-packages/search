@@ -8,7 +8,7 @@ Questions and open-ended ideas go to the [discussions board](https://github.com/
 
 ## Pull requests
 
-Every change comes with a test, and `./test.sh` passes: it runs the tests and requires every line of the package to run. `random_test.bx` compares every search with the plainest one, and a case that showed a mistake belongs in `api_test.bx`. The answers of Rust, Go and PHP are in `testdata/`; [its README](testdata/README.md) says how to write them again. Format with `binx fmt`, and say what changed in the README. A change that touches speed comes with the table of `bench/run.sh` before and after.
+Every change comes with a test, and `./test.sh` passes: it runs the tests and requires every line of the package to run. `tests/random_test.bx` compares every search with the plainest one, and a case that showed a mistake belongs in `api_test.bx`. The answers of Rust, Go and PHP are in `tests/data/`; [its README](tests/data/README.md) says how to write them again. Format with `binx fmt`, and say what changed in the README. A change that touches speed comes with the table of `bench/run.sh` before and after.
 
 For anything bigger than a fix, open an issue first. One pull request per change.
 

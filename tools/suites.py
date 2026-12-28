@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Copies the test tables of Rust's aho-corasick and memchr into testdata.
+"""Copies the test tables of Rust's aho-corasick and memchr into tests/data.
 
     tools/suites.py aho-corasick/src/tests.rs memchr/src/tests/substring/mod.rs
 
-testdata/aho-corasick.txt, one test on each line, tabs between:
+tests/data/aho-corasick.txt, one test on each line, tabs between:
     its group, its name, the words with | between them, the text, and the
     matches (the word's number, start and end) with spaces between them.
-testdata/memchr.txt:
+tests/data/memchr.txt:
     the word, the text, where it's first and where it's last (-1: nowhere).
 """
 import os
@@ -14,7 +14,7 @@ import re
 import sys
 
 here = os.path.dirname(os.path.abspath(__file__))
-data = os.path.join(here, "..", "testdata")
+data = os.path.join(here, "..", "tests", "data")
 STRING = r'"(?:[^"\\]|\\.)*"'
 
 

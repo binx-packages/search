@@ -373,9 +373,9 @@ Each byte of the words takes 56 bytes at most, plus the fast table. 5,000 words 
 
 ## How it works
 
-**One word** (`needle.bx`). The word's two rarest letters are looked for first, 256 bytes of text at a time, with calculations on eight bytes at once. The word is compared only where they are. When a text has too many false hopes, the search goes on with the Knuth-Morris-Pratt algorithm, which looks at each byte once.
+**One word** (`matching/needle.bx`). The word's two rarest letters are looked for first, 256 bytes of text at a time, with calculations on eight bytes at once. The word is compared only where they are. When a text has too many false hopes, the search goes on with the Knuth-Morris-Pratt algorithm, which looks at each byte once.
 
-**Many words** (`automaton.bx`). It's the automaton of Aho and Corasick, with two changes. The words are written backward, and the text is read backward, one piece at a time. So at each byte the automaton knows which words *start* there, and who wins was decided while building. Nothing is read twice because a longer word didn't work out, which other libraries do. And a piece needs only a few bytes of what follows it, so four pieces are read side by side, and a stream works like a text in memory.
+**Many words** (`matching/automaton.bx`). It's the automaton of Aho and Corasick, with two changes. The words are written backward, and the text is read backward, one piece at a time. So at each byte the automaton knows which words *start* there, and who wins was decided while building. Nothing is read twice because a longer word didn't work out, which other libraries do. And a piece needs only a few bytes of what follows it, so four pieces are read side by side, and a stream works like a text in memory.
 
 With few words, the text without any of their rare letters is passed over first, as for one word.
 
@@ -468,10 +468,10 @@ Against the methods of `String`, on the prose of the first table:
 
 runs the tests and requires every line of the package to run.
 
-- `others_test.bx`: the 227 tests of `aho-corasick` (those without an empty word) and the 37 of `memchr`, each with several settings, then 2,500 random texts with the answers of Rust, Go and PHP. [testdata/README.md](testdata/README.md) says how they're made.
-- `random_test.bx`: 3,000 random texts against the plainest search there is, every word tried at every place, with every setting: whole words, capitals, the three winners, small tables, small pieces, and the text cut at random for the streams.
-- `stream_test.bx`: files, streams, and texts and lists of words made to be slow.
-- `api_test.bx`: every function and setting.
+- `tests/others_test.bx`: the 227 tests of `aho-corasick` (those without an empty word) and the 37 of `memchr`, each with several settings, then 2,500 random texts with the answers of Rust, Go and PHP. [tests/data/README.md](tests/data/README.md) says how they're made.
+- `tests/random_test.bx`: 3,000 random texts against the plainest search there is, every word tried at every place, with every setting: whole words, capitals, the three winners, small tables, small pieces, and the text cut at random for the streams.
+- `tests/stream_test.bx`: files, streams, and texts and lists of words made to be slow.
+- `tests/api_test.bx`: every function and setting.
 
 `bench/run.sh` writes the speed table again. It needs Go, Rust and Python.
 
