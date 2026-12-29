@@ -409,25 +409,25 @@ With few words, the text without any of their rare letters is passed over first,
 
 | | BinX | BinX, tuned | Go | Rust |
 |---|---|---|---|---|
-| **5,000 words**, all matches (19,782) | **19.0 ms** | 17.0 ms | 44.3 ms | 50.4 ms (19.2 ms with its larger DFA) |
-| 5,000 words, all replaced | **25.0 ms** | 22.5 ms | 70.5 ms | 51.4 ms |
-| 5,000 words, which ones are there | **20.0 ms** | 16.5 ms | 63.3 ms | 50.3 ms |
-| 100 words, all matches (429) | 16.5 ms | 15.0 ms | 37.6 ms | **16.2 ms** |
-| 5 words, all matches (136) | 3.1 ms | 3.9 ms | 37.6 ms | **1.1 ms** |
-| Building 5,000 words | 8.3 ms | 7.8 ms | 112 ms | **3.3 ms** |
-| 100 words in 1,000 comments, ignoring capitals | 0.56 ms | 0.53 ms | 0.96 ms | **0.35 ms** |
-| One word that isn't there | 0.75 ms | 1.03 ms | **0.27 ms** | 0.31 ms |
-| One word that isn't there, with common letters | 2.6 ms | 2.3 ms | 3.3 ms | **0.43 ms** |
-| One word, every place (8,632) | 2.3 ms | 2.1 ms | 4.3 ms | **0.47 ms** |
-| One word ignoring capitals | 1.8 ms | 1.8 ms | 15.0 ms | **0.44 ms** |
-| One word from the end | **2.5 ms** | 1.3 ms | 12.8 ms | 2.9 ms |
-| One byte, counted | 0.42 ms | 0.42 ms | **0.21 ms** | 0.24 ms |
-| The first of three bytes | 1.5 ms | 2.2 ms | 5.2 ms | **0.33 ms** |
-| `aaa...b` in 1 MB of `a` | 2.1 ms | 1.7 ms | **1.3 ms** | 1.3 ms |
+| **5,000 words**, all matches (19,782) | **19.5 ms** | 18.0 ms | 46.9 ms | 50.3 ms (19.1 ms with its larger DFA) |
+| 5,000 words, all replaced | **26.5 ms** | 23.0 ms | 73.0 ms | 51.2 ms |
+| 5,000 words, which ones are there | **20.0 ms** | 17.5 ms | 65.0 ms | 50.3 ms |
+| 100 words, all matches (429) | 17.0 ms | 15.0 ms | 39.0 ms | **16.1 ms** |
+| 5 words, all matches (136) | 3.1 ms | 4.0 ms | 38.9 ms | **1.1 ms** |
+| Building 5,000 words | 8.0 ms | 7.5 ms | 115 ms | **3.3 ms** |
+| 100 words in 1,000 comments, ignoring capitals | 0.56 ms | 0.55 ms | 1.00 ms | **0.35 ms** |
+| One word that isn't there | **0.25 ms** | 0.27 ms | 0.27 ms | 0.33 ms |
+| One word that isn't there, with common letters | 0.53 ms | 0.53 ms | 3.4 ms | **0.44 ms** |
+| One word, every place (8,632) | 0.73 ms | 0.72 ms | 4.5 ms | **0.47 ms** |
+| One word ignoring capitals | 2.1 ms | 2.1 ms | 15.6 ms | **0.44 ms** |
+| One word from the end | **0.27 ms** | 0.26 ms | 13.3 ms | 2.9 ms |
+| One byte, counted | 0.43 ms | 0.43 ms | **0.21 ms** | 0.24 ms |
+| The first of three bytes | 1.5 ms | 2.2 ms | 5.4 ms | **0.33 ms** |
+| `aaa...b` in 1 MB of `a` | **0.03 ms** | 0.03 ms | 1.3 ms | 1.3 ms |
 
 - **BinX** has every check on. **BinX, tuned** is the same program built with `--unchecked`, which turns off the checks on lists and numbers. It gains little here, and some loops are even slower: there's no reason to use it for this package.
 - **With many words, BinX is first**, because it reads four pieces of text side by side. Rust's default for 5,000 words uses much less memory: 0.4 MB, against 6 MB here.
-- **With one word or five, Rust is 2 to 7 times faster.** It uses the processor's SIMD instructions by hand, on 16 bytes at a time. BinX has no such instructions, and the compiler finds part of them by itself.
+- **One plain word is a close race with Rust**: BinX's own search looks for the word's two rarest bytes. **Rust is 3 to 5 times faster with five words, with three bytes and ignoring capitals.** It uses the processor's SIMD instructions by hand there, on 16 bytes at a time. BinX has no such instructions, and the compiler finds part of them by itself.
 - Go's `petar-dambovaliev/aho-corasick` counts 19,886 matches with the 5,000 words, and its `ReplaceAll` stops with a panic on this text. So the replacing line is Go's own `strings.NewReplacer`, and "which ones are there" is `cloudflare/ahocorasick`.
 
 A text made to be slow: two words, `a` and many `a` followed by a `b`, in 300,000 `a`. The longest wins. The others read the same text again after each match:
@@ -440,15 +440,7 @@ A text made to be slow: two words, `a` and many `a` followed by a `b`, in 300,00
 
 Go's `strings.NewReplacer` takes 17, 28 and 103 ms for it.
 
-Against the methods of `String`, on the prose of the first table:
-
-| | built in | this package |
-|---|---|---|
-| A word that isn't there, starting with a rare letter (`Chicoutimi`) | **0.34 ms** | 0.75 ms |
-| The same with a common letter (`entrepreneur`) | 16.0 ms | **2.6 ms** |
-| `replace` of a word that's there 8,632 times | 32.0 ms | **6.0 ms** |
-| A word in 1,000 comments of 200 bytes | 0.36 ms | **0.15 ms** |
-| 50,000 `a` then a `b`, in 1 MB of `a` | 2,069 ms | **3 ms** |
+One plain word, without options, is given to `String`'s own `find` and `replace`, so this package is as fast as they are: 0.26 ms and 0.25 ms for a word that isn't there, 1.6 ms for both to replace one that's there 8,632 times. Looking for it in 1,000 comments of 200 bytes costs a little more here: 0.040 ms against 0.032 ms.
 
 ## Limits
 
