@@ -401,7 +401,7 @@ With few words, the text without any of their rare letters is passed over first,
 | A limit on memory | ❌ | ✅ | ❌ | ✅ |
 | Highlight, excerpt, mask, fill in names | ❌ | ❌ | ✅ some | ✅ |
 | An empty word among many | ✅ | ✅ | ❌ | ❌ refused |
-| SIMD for few words (Teddy) | ❌ | ✅ | ❌ | ❌ |
+| Few words, 16 bytes at a time (SIMD) | ❌ | ✅ | ❌ | ✅ up to 16 words |
 
 ## Speed
 
@@ -409,25 +409,25 @@ With few words, the text without any of their rare letters is passed over first,
 
 | | BinX | BinX, tuned | Go | Rust |
 |---|---|---|---|---|
-| **5,000 words**, all matches (19,782) | **19.5 ms** | 18.0 ms | 46.9 ms | 50.3 ms (19.1 ms with its larger DFA) |
-| 5,000 words, all replaced | **26.5 ms** | 23.0 ms | 73.0 ms | 51.2 ms |
-| 5,000 words, which ones are there | **20.0 ms** | 17.5 ms | 65.0 ms | 50.3 ms |
-| 100 words, all matches (429) | 17.0 ms | 15.0 ms | 39.0 ms | **16.1 ms** |
-| 5 words, all matches (136) | 3.1 ms | 4.0 ms | 38.9 ms | **1.1 ms** |
-| Building 5,000 words | 8.0 ms | 7.5 ms | 115 ms | **3.3 ms** |
-| 100 words in 1,000 comments, ignoring capitals | 0.56 ms | 0.55 ms | 1.00 ms | **0.35 ms** |
-| One word that isn't there | **0.25 ms** | 0.27 ms | 0.27 ms | 0.33 ms |
-| One word that isn't there, with common letters | 0.53 ms | 0.53 ms | 3.4 ms | **0.44 ms** |
-| One word, every place (8,632) | 0.73 ms | 0.72 ms | 4.5 ms | **0.47 ms** |
-| One word ignoring capitals | 2.1 ms | 2.1 ms | 15.6 ms | **0.44 ms** |
-| One word from the end | **0.27 ms** | 0.26 ms | 13.3 ms | 2.9 ms |
-| One byte, counted | 0.43 ms | 0.43 ms | **0.21 ms** | 0.24 ms |
-| The first of three bytes | 1.5 ms | 2.2 ms | 5.4 ms | **0.33 ms** |
-| `aaa...b` in 1 MB of `a` | **0.03 ms** | 0.03 ms | 1.3 ms | 1.3 ms |
+| **5,000 words**, all matches (19,782) | **18.0 ms** | 16.0 ms | 43.8 ms | 50.2 ms (18.9 ms with its larger DFA) |
+| 5,000 words, all replaced | **24.0 ms** | 22.0 ms | 69.6 ms | 51.2 ms |
+| 5,000 words, which ones are there | **18.5 ms** | 16.5 ms | 59.8 ms | 50.2 ms |
+| 100 words, all matches (429) | 16.5 ms | 14.5 ms | 37.4 ms | **15.8 ms** |
+| 5 words, all matches (136) | **0.73 ms** | 0.73 ms | 37.4 ms | 1.12 ms |
+| Building 5,000 words | 7.8 ms | 7.3 ms | 109 ms | **3.2 ms** |
+| 100 words in 1,000 comments, ignoring capitals | 0.55 ms | 0.53 ms | 0.96 ms | **0.35 ms** |
+| One word that isn't there | **0.25 ms** | 0.25 ms | 0.26 ms | 0.31 ms |
+| One word that isn't there, with common letters | 0.52 ms | 0.52 ms | 3.2 ms | **0.43 ms** |
+| One word, every place (8,632) | 0.72 ms | 0.70 ms | 4.4 ms | **0.47 ms** |
+| One word ignoring capitals | 0.52 ms | 0.50 ms | 15.0 ms | **0.43 ms** |
+| One word from the end | **0.25 ms** | 0.25 ms | 12.5 ms | 2.9 ms |
+| One byte, counted | 0.41 ms | 0.41 ms | **0.21 ms** | 0.23 ms |
+| The first of three characters | 0.34 ms | 0.33 ms | 5.1 ms | **0.33 ms** |
+| `aaa...b` in 1 MB of `a` | **0.02 ms** | 0.02 ms | 1.3 ms | 1.3 ms |
 
 - **BinX** has every check on. **BinX, tuned** is the same program built with `--unchecked`, which turns off the checks on lists and numbers. It gains little here, and some loops are even slower: there's no reason to use it for this package.
 - **With many words, BinX is first**, because it reads four pieces of text side by side. Rust's default for 5,000 words uses much less memory: 0.4 MB, against 6 MB here.
-- **One plain word is a close race with Rust**: BinX's own search looks for the word's two rarest bytes. **Rust is 3 to 5 times faster with five words, with three bytes and ignoring capitals.** It uses the processor's SIMD instructions by hand there, on 16 bytes at a time. BinX has no such instructions, and the compiler finds part of them by itself.
+- **Up to 16 words, and up to 16 characters of `A` to `Z` and the like, are looked for 16 bytes at a time**, with BinX's own `find_any`. So 5 words take hardly longer than one, and are found before Rust finds them. One plain word is a close race: Rust is ahead when the word is there often or has common letters, BinX when it isn't there or is looked for from the end. **Rust is first with one byte, with short texts, with 100 words by a little, and in building a list of words.**
 - Go's `petar-dambovaliev/aho-corasick` counts 19,886 matches with the 5,000 words, and its `ReplaceAll` stops with a panic on this text. So the replacing line is Go's own `strings.NewReplacer`, and "which ones are there" is `cloudflare/ahocorasick`.
 
 A text made to be slow: two words, `a` and many `a` followed by a `b`, in 300,000 `a`. The longest wins. The others read the same text again after each match:

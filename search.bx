@@ -713,6 +713,10 @@ type Chars {
   // Pairs to pass over text without any, when they're few.
   filters: List[Int]
 
+  // The characters as texts, for BinX's `find_any`: when they're few and all
+  // of one byte. Else none.
+  quick: List[String]
+
   // The place after the one at `at`, when it's one of them; else -1.
   private fn past(self, b: Bytes, at: Int) -> Int {
     let flag = self.flags[b.byte(at)]
@@ -760,6 +764,9 @@ type Chars {
           return at
         }
         at += 1
+      }
+      if at < n and self.quick.len() > 0 {
+        return b.find_any(self.quick, at) ?? -1
       }
       if at < n and self.filters.len() > 0 {
         cursor.go(b, self.filters, at)
@@ -889,7 +896,7 @@ fn chars(set: String) -> Chars {
     }
     at += width(c)
   }
-  Chars(flags, wide, single_filters(flags))
+  Chars(flags, wide, single_filters(flags), few_characters(flags))
 }
 
 // Any of these byte values, 0 to 255: for data that isn't text. Others are
@@ -899,7 +906,7 @@ fn any_byte(values: List[Int]) -> Chars {
   for i in 0..256 {
     flags.push(values.contains(i) ? 1 : 0)
   }
-  Chars(flags, [], single_filters(flags))
+  Chars(flags, [], single_filters(flags), few_characters(flags))
 }
 
 private fn single_filters(flags: List[Int]) -> List[Int] {
@@ -913,6 +920,21 @@ private fn single_filters(flags: List[Int]) -> List[Int] {
         out.push(x)
       }
     }
+  }
+  out
+}
+
+// The characters as texts, up to 16 of them, when each is one byte.
+private fn few_characters(flags: List[Int]) -> List[String] {
+  var out: List[String] = []
+  for i in 0..256 {
+    if flags[i] == 0 {
+      continue
+    }
+    if i > 127 or out.len() == 16 {
+      return []
+    }
+    out.push(String.from_bytes([i]) ?? "")
   }
   out
 }

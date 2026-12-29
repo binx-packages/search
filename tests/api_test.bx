@@ -290,6 +290,28 @@ fn test_some_bytes() {
   assert_eq(search.chars("<>").find_from(long, 120_001), none)
 }
 
+// Each way of passing over a text gives the same places: 16 bytes at a time for
+// up to 16 characters of one byte, by pairs up to 20 or with others, and byte by
+// byte for more.
+fn test_few_and_many_characters() {
+  for set in ["<", "<>&", "0123456789<>&;:!", "0123456789<>&;:!?", "0123456789<>&;:!?ABCDEFG", "<é"] {
+    let marks = search.chars(set)
+    for before in [0, 1, 15, 16, 255, 256, 257, 270, 271, 272, 273, 600, 5000] {
+      let clean = "z".repeat(before)
+      assert_eq(marks.find(clean), none)
+      for after in [0, 1, 15, 16, 40] {
+        let text = "{clean}<{"y".repeat(after)}<"
+        assert_eq(marks.find(text), before)
+        assert_eq(marks.find_from(text, before + 1), before + 1 + after)
+        assert_eq(marks.find_all(text), [before, before + 1 + after])
+      }
+    }
+  }
+  assert_eq(search.any_byte([0]).find_from_bytes(bytes([1, 0]), 0), 1)
+  let zeros = "{"z".repeat(1000)}\0".to_bytes()
+  assert_eq(search.any_byte([0]).find_from_bytes(zeros, 0), 1000)
+}
+
 fn test_a_rule_for_characters() {
   let upper = fn(c: Int) => c >= 65 and c <= 90
   assert_eq(search.find_where("à Laval, QC", upper), 3)
