@@ -406,11 +406,18 @@ type Finder {
   // A word that isn't UTF-8 is never found in a String.
   is_text: Bool
 
+  // The word when it's text, taken as it is: then String's own methods are the
+  // quickest.
+  exact: String?
+
   // ---------------- where it is
 
   // Is it there?
   fn contains(self, text: String) -> Bool {
-    self.is_text and self.contains_bytes(text.to_bytes())
+    match self.exact {
+      some(word) -> text.contains(word)
+      none -> self.is_text and self.contains_bytes(text.to_bytes())
+    }
   }
 
   fn contains_bytes(self, data: Bytes) -> Bool {
@@ -532,7 +539,10 @@ type Finder {
 
   // Every place replaced by `with`.
   fn replace(self, text: String, with: String) -> String {
-    self.replace_n(text, with, -1)
+    match self.exact {
+      some(word) -> text.replace(word, with)
+      none -> self.replace_n(text, with, -1)
+    }
   }
 
   // The first `n` places replaced (-1 for all).
@@ -566,7 +576,10 @@ type Finder {
 
   // The pieces between the places it is: one more than there are places.
   fn split(self, text: String) -> List[String] {
-    self.split_n(text, -1)
+    match self.exact {
+      some(word) -> text.split(word)
+      none -> self.split_n(text, -1)
+    }
   }
 
   // At most `n` pieces: the last one has the rest of the text (-1 for all).
@@ -640,7 +653,7 @@ type Finder {
 
 // A finder for one word: finder("Laval").find_all(text).
 fn finder(word: String) -> Finder {
-  Finder(plain(word), true)
+  Finder(plain(word), true, word.len() > 0 ? word : none)
 }
 
 // A finder with settings: ignore_case, whole_words and word_chars.
@@ -651,7 +664,12 @@ fn finder_with(word: String, options: Options) -> Finder {
 // A finder for bytes that needn't be text.
 fn finder_bytes(word: Bytes, options: Options) -> Finder {
   let more = code_points(options.word_chars)
-  Finder(needle.needle(word, options.ignore_case, options.whole_words, more), is_text(word))
+  let exact = word.len() > 0 and not options.ignore_case and not options.whole_words
+  Finder(
+    needle.needle(word, options.ignore_case, options.whole_words, more),
+    is_text(word),
+    exact ? word.to_string() : none,
+  )
 }
 
 private fn is_text(b: Bytes) -> Bool {

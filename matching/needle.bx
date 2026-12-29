@@ -1,6 +1,10 @@
 /*
   needle.bx: finding one word in bytes.
 
+  A word taken as it is, capitals and all, is found by BinX's own `find` and
+  `find_last`. The rest of this file is for what those don't do: capitals that
+  don't matter, whole words, and matches that share bytes.
+
   Going forward:
     1. blocks.Cursor passes over the blocks that don't have the word's two
        rarest bytes, and blocks.near finds the pair itself, eight bytes at a
@@ -150,12 +154,38 @@ private fn borders(word: Bytes) -> List[Int] {
 
 // ================================================================ forward
 
+// One match after the other with BinX's own search. Each one moves on by the
+// whole word, so the time still grows with the text alone.
+private fn each(word: Bytes, b: Bytes, from: Int, limit: Int, keep: Bool) -> Run {
+  var found: List[Int] = []
+  var count = 0
+  var at = from
+  while at <= b.len() and count != limit {
+    let start = b.find(word, at) ?? -1
+    if start < 0 {
+      return Run(found, count, b.len())
+    }
+    if keep {
+      found.push(start)
+    }
+    count += 1
+    at = start + word.len()
+  }
+  Run(found, count, at)
+}
+
 /*
   The matches that start at `from` or after. `limit` of them at most (-1 for
   all). With `keep`, where each one starts is noted; without, they're only
   counted. `overlapping` finds those that share bytes with the one before.
 */
 fn run(n: Needle, b: Bytes, from: Int, overlapping: Bool, limit: Int, keep: Bool) -> Run {
+  // Matches that share bytes stay below: with `find`, "aaaa" in a long line of
+  // "a" would be compared again at every place.
+  if not n.fold and not n.whole and not overlapping {
+    return each(n.word, b, from, limit, keep)
+  }
+
   let size = n.word.len()
   let last = b.len() - size
   var found: List[Int] = []
@@ -287,6 +317,10 @@ fn count_byte(b: Bytes, c: Int, other: Int) -> Int {
 
 // Where the last match that ends at `end` or before starts, or -1.
 fn last(n: Needle, b: Bytes, end: Int) -> Int {
+  if not n.fold and not n.whole and end == b.len() {
+    return b.find_last(n.word) ?? -1
+  }
+
   let size = n.word.len()
   var top = end - size
   var spent = 0

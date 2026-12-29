@@ -55,10 +55,10 @@ The methods that `String` already has are often enough. Use them first:
 
 | You want | Use |
 |---|---|
-| Is one word in a text? Where is it first? | `text.contains(word)`, `text.find(word)`. They're built in and need no package. |
-| One word replaced everywhere, or a split on one word, in a short text | `text.replace(a, b)`, `text.split(sep)` |
-| The same in megabytes of text, or in text that strangers send | this package: 5 times faster at replacing a word that starts with a common letter, and never slow |
-| A search from a position, from the end, all the places, a count | this package: `String` has none of these |
+| Is one word in a text? Where is it first, last, or from a position on? | `text.contains(word)`, `text.find(word)`, `text.find_last(word)`, `text.find(word, 10)`. They're built in, need no package, and are as fast as this one. |
+| One word replaced everywhere, or a split on one word | `text.replace(a, b)`, `text.split(sep)` |
+| All the places of a word, a count, whole words, or capitals that don't matter | this package |
+| The first `n` replaced, a split from the end, both sides of a mark | this package |
 | Many words | this package |
 | A pattern, like "three digits, then a dash" | [regex](https://github.com/binx-packages/regex) |
 | "Montreal" that finds "Montréal" | [text](https://github.com/binx-packages/text): `text.contains_match` |
@@ -373,7 +373,7 @@ Each byte of the words takes 56 bytes at most, plus the fast table. 5,000 words 
 
 ## How it works
 
-**One word** (`matching/needle.bx`). The word's two rarest letters are looked for first, 256 bytes of text at a time, with calculations on eight bytes at once. The word is compared only where they are. When a text has too many false hopes, the search goes on with the Knuth-Morris-Pratt algorithm, which looks at each byte once.
+**One word** (`matching/needle.bx`). A word taken as it is goes to the search that BinX has built in, 64 bytes of text at a time. For whole words, capitals that don't matter and overlapping places, the word's two rarest letters are looked for first, 256 bytes of text at a time, with calculations on eight bytes at once. The word is compared only where they are. When a text has too many false hopes, the search goes on with the Knuth-Morris-Pratt algorithm, which looks at each byte once.
 
 **Many words** (`matching/automaton.bx`). It's the automaton of Aho and Corasick, with two changes. The words are written backward, and the text is read backward, one piece at a time. So at each byte the automaton knows which words *start* there, and who wins was decided while building. Nothing is read twice because a longer word didn't work out, which other libraries do. And a piece needs only a few bytes of what follows it, so four pieces are read side by side, and a stream works like a text in memory.
 
@@ -455,7 +455,7 @@ Against the methods of `String`, on the prose of the first table:
 - **An empty word among many is refused** with `Invalid`. Rust and Go find it between all letters. In a filter it's nearly always a mistake: an empty line at the end of a file.
 - `ignore_case` is for `A` to `Z`. See [Capitals](#capitals-accents-and-whole-words).
 - `find_overlapping` can give many matches: 1,000 words that are each other's beginnings give 1,000 matches at each place. Its time grows with the text and with the number of matches.
-- One `find_from` far into a long text costs a few microseconds before it starts. To go over all the matches, use `find_all`, not `find_from` in a loop.
+- One `find_from` far into a long text costs a few microseconds before it starts (nothing for one word without options). To go over all the matches, use `find_all`, not `find_from` in a loop.
 - Words nearly alike ("Montrael") aren't found: that's another kind of search.
 - Rust's low-level parts have no equivalent: walking the automaton by hand, and its choice between three kinds of automaton (`table_memory` chooses here).
 - `text.search_key` and this package work together, but positions are then those of the key, not of the text.

@@ -193,6 +193,8 @@ fn test_almost_matches_everywhere() -> ! {
     let fold = search.finder_with(word, search.Options(ignore_case: true))
     assert_eq(fold.count(text), 0)
     assert_eq(fold.find_last(text), none)
+    assert_eq(fold.find("{text}{word.upper()}"), 1_000_000)
+    assert_eq(fold.find_last("{word.upper()}{text}"), 0)
   }
   assert_eq(search.finder(half).count_overlapping(text), 1_000_000 - 5000 + 1)
 
