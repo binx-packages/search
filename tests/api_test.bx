@@ -472,3 +472,15 @@ fn test_must_stops_with_the_reason() {
 private fn build_a_mistake() {
   let _ = search.must([""])
 }
+
+// Words that aren't text go by their rarest bytes, and one can be cut off by
+// the end.
+fn test_bytes_that_are_no_text() -> ! {
+  var text = "Laval ".repeat(100).to_bytes().to_list()
+  let word: List[Byte] = [255, 254, 101, 101, 101, 101, 101, 101]
+  let w = search.words_bytes([word.to_bytes()], search.Options())?
+  text.append([255, 254])
+  assert_eq(w.count_bytes(text.to_bytes()), 0)
+  text.append(word)
+  assert_eq(w.count_bytes(text.to_bytes()), 1)
+}

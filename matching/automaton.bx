@@ -89,6 +89,11 @@ type Automaton {
   nearest: Int
   farthest: Int
 
+  // The words themselves, when BinX's `find_any` can look for all of them at
+  // once: few, and text. It takes the place of the filters.
+  quick: List[String]
+  fold: Bool
+
   // The largest piece read at once.
   piece: Int
 
@@ -423,8 +428,31 @@ fn build(words: List[Bytes], skip: List[Bool], plan: Plan) -> Automaton! {
     filters: pairs.numbers,
     nearest: pairs.nearest,
     farthest: pairs.farthest,
+    quick: plan.filters == 0 ? [] : few_words(words, skip),
+    fold: plan.fold,
     piece: plan.piece > longest ? plan.piece : longest,
   )
+}
+
+// The most words that `find_any` is used for: with more, too many places of a
+// text look right.
+let FEW = 16
+
+private fn few_words(words: List[Bytes], skip: List[Bool]) -> List[String] {
+  var out: List[String] = []
+  for i in 0..words.len() {
+    if skip[i] {
+      continue
+    }
+    if out.len() == FEW {
+      return []
+    }
+    match words[i].to_string() {
+      some(w) -> out.push(w)
+      none -> return []
+    }
+  }
+  out
 }
 
 type Filters {
@@ -717,13 +745,28 @@ fn run(a: Automaton, b: Bytes, from: Int, overlapping: Bool, limit: Int, keep: B
   var size = 512
 
   // The filter is left when it lets too much through.
-  var filtering = a.filters.len() > 0 and (overlapping or a.wins != 2)
+  let any_order = overlapping or a.wins != 2
+  var quick = any_order and a.quick.len() > 0
+  var filtering = any_order and not quick and a.filters.len() > 0
   var read = 0
   var cursor = blocks.Cursor(from)
 
   while a.longest > 0 and at <= last and count != limit {
     var low = at
     var high = at + size
+    if quick {
+      let place = (a.fold ? b.find_any_ignoring_case(a.quick, at) : b.find_any(a.quick, at)) ?? last + 1
+      if place > last {
+        at = last + 1
+        break
+      }
+      low = place
+      high = place + 1
+      read += a.longest + 256
+      if read > 4096 and read * 3 > high - from {
+        quick = false
+      }
+    }
     if filtering {
       cursor.go(b, a.filters, at + a.nearest)
       let place = first_pair(b, a.filters, cursor.at, cursor.at + 256)
