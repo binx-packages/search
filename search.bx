@@ -130,7 +130,7 @@ fn count(text: String, word: String) -> Int {
 // What comes before the first `mark`; the whole text when it isn't there.
 fn before(text: String, mark: String) -> String {
   match finder(mark).find(text) {
-    some(i) -> text.slice(0, i)
+    some(i) -> part(text, 0, i)
     none -> text
   }
 }
@@ -138,7 +138,7 @@ fn before(text: String, mark: String) -> String {
 // What comes before the last `mark`; the whole text when it isn't there.
 fn before_last(text: String, mark: String) -> String {
   match finder(mark).find_last(text) {
-    some(i) -> text.slice(0, i)
+    some(i) -> part(text, 0, i)
     none -> text
   }
 }
@@ -146,7 +146,7 @@ fn before_last(text: String, mark: String) -> String {
 // What comes after the first `mark`; the whole text when it isn't there.
 fn after(text: String, mark: String) -> String {
   match finder(mark).find(text) {
-    some(i) -> text.slice(i + mark.len(), text.len())
+    some(i) -> part(text, i + mark.len(), text.len())
     none -> text
   }
 }
@@ -154,7 +154,7 @@ fn after(text: String, mark: String) -> String {
 // What comes after the last `mark`; the whole text when it isn't there.
 fn after_last(text: String, mark: String) -> String {
   match finder(mark).find_last(text) {
-    some(i) -> text.slice(i + mark.len(), text.len())
+    some(i) -> part(text, i + mark.len(), text.len())
     none -> text
   }
 }
@@ -167,7 +167,7 @@ fn between(text: String, open: String, close: String) -> String? {
     none -> return none
   }
   match finder(close).find_from(text, from) {
-    some(i) -> text.slice(from, i)
+    some(i) -> part(text, from, i)
     none -> none
   }
 }
@@ -315,7 +315,7 @@ type Match {
 
   // The match in the text it was found in.
   fn of(self, text: String) -> String {
-    text.slice(self.start, self.end)
+    part(text, self.start, self.end)
   }
 
   // The match in the bytes it was found in.
@@ -359,9 +359,25 @@ private fn patched(b: Bytes, cuts: List[Int], with: List[Bytes]) -> Bytes {
   out.to_bytes()
 }
 
-// Bytes that are known to be text.
+// A piece of a text. Beside it may stand bytes that are no letter (a visitor's), where a
+// String isn't cut: each becomes � then.
+@inline
+private fn part(text: String, from: Int, to: Int) -> String {
+  if is_edge(text, from) and is_edge(text, to) {
+    return text.slice(from, to)
+  }
+  text.to_bytes().slice(from, to).to_string_lossy()
+}
+
+@inline
+private fn is_edge(text: String, at: Int) -> Bool {
+  at >= text.len() or text.byte(at) & 0xC0 != 0x80
+}
+
+// Bytes as text. A visitor's text (`req.body`) may hold some that are no letter: each
+// becomes �.
 private fn text_of(b: Bytes) -> String {
-  b.to_string() ?? panic("search: a match cut a letter")
+  b.to_string_lossy()
 }
 
 // The pieces between cuts of `size` bytes that start at `places`.
@@ -369,10 +385,10 @@ private fn pieces(text: String, places: List[Int], size: Int) -> List[String] {
   var out: List[String] = []
   var at = 0
   for p in places {
-    out.push(text.slice(at, p))
+    out.push(part(text, at, p))
     at = p + size
   }
-  out.push(text.slice(at, text.len()))
+  out.push(part(text, at, text.len()))
   out
 }
 
@@ -567,7 +583,7 @@ type Finder {
   // The last place replaced.
   fn replace_last(self, text: String, with: String) -> String {
     match self.find_last(text) {
-      some(i) -> "{text.slice(0, i)}{with}{text.slice(i + self.needle.word.len(), text.len())}"
+      some(i) -> "{part(text, 0, i)}{with}{part(text, i + self.needle.word.len(), text.len())}"
       none -> text
     }
   }
@@ -645,7 +661,7 @@ type Finder {
 
   private fn cut_at(self, text: String, at: Int?) -> Cut? {
     match at {
-      some(i) -> Cut(text.slice(0, i), text.slice(i + self.needle.word.len(), text.len()))
+      some(i) -> Cut(part(text, 0, i), part(text, i + self.needle.word.len(), text.len()))
       none -> none
     }
   }
@@ -869,10 +885,10 @@ type Chars {
     var out: List[String] = []
     var from = 0
     for p in self.find_all_bytes(b) {
-      out.push(text.slice(from, p))
+      out.push(part(text, from, p))
       from = self.past(b, p)
     }
-    out.push(text.slice(from, text.len()))
+    out.push(part(text, from, text.len()))
     out
   }
 }
@@ -1227,10 +1243,10 @@ type Words {
     var out: List[String] = []
     var at = 0
     for i in 0..found.len() / 2 {
-      out.push(text.slice(at, found[i * 2]))
+      out.push(part(text, at, found[i * 2]))
       at = found[i * 2] + self.text_engine.length[found[i * 2 + 1]]
     }
-    out.push(text.slice(at, text.len()))
+    out.push(part(text, at, text.len()))
     out
   }
 
@@ -1513,7 +1529,7 @@ private fn around(text: String, m: Match, options: Excerpt) -> String {
     to = x < m.end ? to : x
   }
 
-  let middle = text.slice(from, to).trim()
+  let middle = part(text, from, to).trim()
   "{from > 0 ? options.omission : ""}{middle}{to < b.len() ? options.omission : ""}"
 }
 

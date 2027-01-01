@@ -2,6 +2,7 @@
   api_test.bx: every function and setting, with the README's examples.
 */
 
+import http
 import process
 import search
 
@@ -505,4 +506,24 @@ fn test_bytes_that_are_no_text() -> ! {
   assert_eq(w.count_bytes(text.to_bytes()), 0)
   text.append(word)
   assert_eq(w.count_bytes(text.to_bytes()), 1)
+}
+
+// A visitor's text may hold bytes that aren't text. None stops the program.
+fn test_bytes_that_are_not_text() -> ! {
+  for broken in [[195], [128], [255], [240, 159], [0xC3, 0x28], [0xED, 0xA0, 0x80]] {
+    let bad = http.bytes(Bytes.from_list(broken) ?? "".to_bytes(), "").body
+    for s in [bad, "abc " + bad, bad + " d", "é" + bad + "\"", "ABC-" + bad + "é"] {
+      assert(search.highlight(s, ["ABC", "abc"]).contains("�"))
+      assert(search.replace(s, {"abc": "x"}).contains("�"))
+      assert(search.fill(s, {"abc": "x"}).contains("�"))
+      assert(search.remove(s, ["abc"]).contains("�"))
+      let _ = search.replace_first(s, "a", "b")
+      let _ = search.replace_last(s, "a", "b")
+      let _ = search.excerpt(s, ["abc"])
+      let _ = search.between(s, "a", "c")
+      let _ = search.before(s, "d")
+      let _ = search.after(s, "a")
+      let _ = search.words([s, "abc"])?
+    }
+  }
 }

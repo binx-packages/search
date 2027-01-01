@@ -444,6 +444,7 @@ One plain word, without options, is given to `String`'s own `find` and `replace`
 
 ## Limits
 
+- **Bytes that aren't text**: a visitor's text (`req.body`) may hold some. Searching takes them as they are. In a new text, each becomes `�`.
 - **An empty word among many is refused** with `Invalid`. Rust and Go find it between all letters. In a filter it's nearly always a mistake: an empty line at the end of a file.
 - `ignore_case` is for `A` to `Z`. See [Capitals](#capitals-accents-and-whole-words).
 - `find_overlapping` can give many matches: 1,000 words that are each other's beginnings give 1,000 matches at each place. Its time grows with the text and with the number of matches.
